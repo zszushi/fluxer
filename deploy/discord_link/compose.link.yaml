@@ -2,8 +2,12 @@
 services:
   fluxer:
     env_file: ./link-secrets/link-api.env
+    environment:
+      FLUXER_NATIVE_API__DISCORD_NATIVE_DIR: /run/discord-native
+    volumes:
+      - ./link-ledger:/run/discord-native:rw
   discord-link:
-    image: localhost/fluxer-discord-link:3
+    image: localhost/fluxer-discord-link:4
     restart: unless-stopped
     env_file: ./link-secrets/link.env
     read_only: true

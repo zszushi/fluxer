@@ -3,6 +3,7 @@
 !mapping.py
 !roles.py
 !mirror.py
+!native_transport.py
 !emoji_sync.py
 !sticker_sync.py
 !main.py

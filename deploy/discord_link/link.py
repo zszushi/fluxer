@@ -26,6 +26,7 @@ def init_db(db):
     CREATE TABLE IF NOT EXISTS emoji_links(discord TEXT PRIMARY KEY,fluxer TEXT NOT NULL,
       name TEXT NOT NULL,animated INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS panel(channel TEXT PRIMARY KEY, message TEXT, cursor TEXT);
+    CREATE TABLE IF NOT EXISTS native_grants(discord TEXT PRIMARY KEY,fluxer TEXT NOT NULL);
     """)
     if "relay" not in {r[1] for r in db.execute("PRAGMA table_info(links)")}:
         with db:
@@ -88,6 +89,13 @@ class Link:
                 history=bool(row[2]),
                 reactions=bool(row[3]),
                 messages=bool(row[4]),
+                as_self=bool(
+                    row[4]
+                    and self.db.execute(
+                        "SELECT 1 FROM native_grants WHERE discord=? AND fluxer=?",
+                        (row[0], uid),
+                    ).fetchone()
+                ),
             )
         if pending:
             result.update(discord=pending[1], name=pending[2])
@@ -181,7 +189,9 @@ class Link:
             if m.get("pending") or m["user"]["id"] != expected or m["user"].get("bot"):
                 raise ValueError()
 
-    async def confirm(self, uid, binding, discord, history, reactions, messages):
+    async def confirm(
+        self, uid, binding, discord, history, reactions, messages, as_self
+    ):
         self.expire()
         pending = self.pending.get((uid, binding))
         current = self.current(uid)
@@ -194,6 +204,8 @@ class Link:
         if did != discord or not all(
             type(x) is bool for x in (messages, history, reactions)
         ):
+            raise ValueError()
+        if messages is not as_self or (messages and not self.c.get("native_posts")):
             raise ValueError()
         if not messages:
             history = reactions = False
@@ -210,6 +222,15 @@ class Link:
             ).fetchall()
             if any(tuple(r) != (did, uid) for r in other):
                 raise ValueError()
+            previous = self.db.execute(
+                "SELECT 1 FROM native_grants WHERE discord=? AND fluxer=?", (did, uid)
+            ).fetchone()
+            if as_self:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO native_grants VALUES(?,?)", (did, uid)
+                )
+            else:
+                self.db.execute("DELETE FROM native_grants WHERE fluxer=?", (uid,))
             self.db.execute(
                 """INSERT INTO links(discord,fluxer,active,history,reactions,relay) VALUES(?,?,1,?,?,?) ON CONFLICT(discord)
                DO UPDATE SET active=1,history=excluded.history,reactions=excluded.reactions,relay=excluded.relay""",
@@ -221,7 +242,7 @@ class Link:
                     uid,
                     name,
                     current[5]
-                    if current and current[4] and messages
+                    if current and current[4] and messages and previous
                     else int(self.now()),
                     self.scope(),
                 ),
@@ -237,6 +258,7 @@ class Link:
                 (uid,),
             )
             self.db.execute("DELETE FROM consent WHERE fluxer=?", (uid,))
+            self.db.execute("DELETE FROM native_grants WHERE fluxer=?", (uid,))
         return {"ok": True}
 
     async def asset(self, did, kind, digest):
@@ -307,6 +329,7 @@ class Link:
                         data["history"],
                         data["reactions"],
                         data["messages"],
+                        data["as_self"],
                     )
                 elif action == "profile":
                     result = await self.profile(uid)

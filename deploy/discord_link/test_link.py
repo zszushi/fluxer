@@ -27,6 +27,7 @@ def link():
             "discord_guild": "5" * 18,
             "panel_channel": "6" * 18,
             "channels": {},
+            "native_posts": True,
         },
     )
     broker.identify = AsyncMock(return_value={"id": DID, "username": "test"})
@@ -53,10 +54,10 @@ async def test_consent_session_and_replay(link):
     with pytest.raises(KeyError):
         await link.callback(state, "x")
     with pytest.raises(ValueError):
-        await link.confirm(UID, "x", DID, True, False, True)
+        await link.confirm(UID, "x", DID, True, False, True, True)
     with pytest.raises(ValueError):
-        await link.confirm(UID, B, "9" * 18, True, False, True)
-    await link.confirm(UID, B, DID, True, False, True)
+        await link.confirm(UID, B, "9" * 18, True, False, True, True)
+    await link.confirm(UID, B, DID, True, False, True, True)
     assert tuple(link.db.execute("select * from links").fetchone()) == (
         DID,
         UID,
@@ -67,7 +68,7 @@ async def test_consent_session_and_replay(link):
     )
     with pytest.raises(ValueError):
         await begin(link, "7" * 18)
-        await link.confirm("7" * 18, B, DID, True, True, True)
+        await link.confirm("7" * 18, B, DID, True, True, True, True)
     link.remove(UID)
     assert not link.status(UID, B)["active"]
     assert link.db.execute("select active from links").fetchone() == (0,)
@@ -82,7 +83,7 @@ async def test_hidden_channel_names_and_no_second_link(link):
     link.c["channel_names"] = {"1234": "private-staff"}
     assert link.status(UID, B)["channels"] == ["対象のテキストチャンネル 1 件"]
     await begin(link)
-    await link.confirm(UID, B, DID, False, False, False)
+    await link.confirm(UID, B, DID, False, False, False, False)
     with pytest.raises(ValueError):
         link.authorize(UID, B)
 
@@ -93,7 +94,23 @@ async def test_expiry(link):
     await begin(link)
     link.now = lambda: 620
     with pytest.raises(ValueError):
-        await link.confirm(UID, B, DID, True, True, True)
+        await link.confirm(UID, B, DID, True, True, True, True)
+
+
+@pytest.mark.asyncio
+async def test_native_author_requires_fresh_approval(link):
+    await begin(link)
+    with pytest.raises(ValueError):
+        await link.confirm(UID, B, DID, True, True, True, False)
+    await link.confirm(UID, B, DID, True, True, True, True)
+    link.db.execute("DELETE FROM native_grants")
+    old = link.status(UID, B)
+    assert old["messages"] and not old["as_self"]
+    await link.confirm(UID, B, DID, True, True, True, True)
+    assert link.status(UID, B)["as_self"]
+    await link.confirm(UID, B, DID, False, False, False, False)
+    assert not link.db.execute("SELECT 1 FROM native_grants").fetchone()
+    assert link.status(UID, B)["active"]
 
 
 @pytest.mark.asyncio
@@ -101,10 +118,10 @@ async def test_server_proof_and_profile(link):
     await begin(link)
     link.member.side_effect = ValueError()
     with pytest.raises(ValueError):
-        await link.confirm(UID, B, DID, False, True, True)
+        await link.confirm(UID, B, DID, False, True, True, True)
     assert not link.current(UID)
     link.member.side_effect = None
-    await link.confirm(UID, B, DID, False, True, True)
+    await link.confirm(UID, B, DID, False, True, True, True)
     link.c["discord_token"] = "sample"
     link.json = AsyncMock(
         return_value={
@@ -161,16 +178,16 @@ async def test_panel_owner_idempotent(link):
 @pytest.mark.asyncio
 async def test_membership_without_messages_and_offline_optout(link):
     await begin(link)
-    await link.confirm(UID, B, DID, True, True, False)
+    await link.confirm(UID, B, DID, True, True, False, False)
     info = link.status(UID, B)
     assert info["active"] and not any(
         info[k] for k in ("messages", "history", "reactions")
     )
     link.member.assert_awaited_once()
-    await link.confirm(UID, B, DID, False, True, True)
+    await link.confirm(UID, B, DID, False, True, True, True)
     assert link.status(UID, B)["messages"]
     link.member.side_effect = TimeoutError()
-    await link.confirm(UID, B, DID, False, False, False)
+    await link.confirm(UID, B, DID, False, False, False, False)
     assert link.current(UID) and not link.status(UID, B)["messages"]
     with pytest.raises(TimeoutError):
-        await link.confirm(UID, B, DID, False, False, True)
+        await link.confirm(UID, B, DID, False, False, True, True)

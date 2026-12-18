@@ -16,7 +16,7 @@ import type {
 } from '@app/api/database/types/MessageTypes';
 import {ChannelEmptyBuckets, ChannelMessageBuckets, ChannelState, Messages} from '@app/api/Tables';
 import {InMemoryCassandraQueryExecutor} from '@app/api/test/InMemoryCassandraQueryExecutor';
-import {generateSnowflake} from '@fluxer/snowflake/src/Snowflake';
+import {createSnowflake, generateSnowflake, snowflakeToDate} from '@fluxer/snowflake/src/Snowflake';
 import * as BucketUtils from '@fluxer/snowflake/src/SnowflakeBuckets';
 import {afterEach, beforeEach, describe, expect, it} from 'vitest';
 
@@ -85,6 +85,44 @@ describe('MessageDataRepository.upsertMessage channel state', () => {
 			last_message_bucket: BucketUtils.makeBucket(newerMessageId),
 		});
 	});
+
+	it.each([true, false])(
+		'keeps pre-channel messages scannable after ordinary writes and edits (history first: %s)',
+		async (historyFirst) => {
+			const repository = new MessageDataRepository();
+			const now = Date.now();
+			const id = (daysAgo: number, sequence = 0) =>
+				createMessageID(
+					createSnowflake({
+						timestamp: now - daysAgo * 86_400_000,
+						workerId: 71,
+						sequence,
+					}),
+				);
+			const channelId = createChannelID(BigInt(id(5)));
+			const oldest = id(50);
+			const sibling = id(50, 1);
+			const recent = id(25);
+			const first = id(3);
+			const latest = id(1);
+			const order = historyFirst ? [recent, first] : [first, recent];
+			for (const messageId of [...order, sibling, oldest, latest]) {
+				await repository.upsertMessage(makeMessageRow(channelId, messageId), null);
+			}
+			const original = makeMessageRow(channelId, recent);
+			await repository.upsertMessage({...original, content: 'edited'}, original);
+			const state = await loadChannelState(channelId);
+			expect(state?.created_bucket).toBe(BucketUtils.makeBucket(oldest));
+			expect(state?.last_message_id).toBe(latest);
+			expect(state?.last_message_bucket).toBe(BucketUtils.makeBucket(latest));
+			const messages = await repository.listMessages(channelId);
+			expect(messages.map((m) => m.id)).toEqual([latest, first, recent, sibling, oldest]);
+			expect(snowflakeToDate(messages.at(-1)!.id).getTime()).toBe(now - 50 * 86_400_000);
+			expect((await repository.listMessages(channelId, first, 2)).map((m) => m.id)).toEqual([recent, sibling]);
+			expect((await repository.listMessages(channelId, sibling)).map((m) => m.id)).toEqual([oldest]);
+			expect((await repository.listMessages(channelId, first, 10, oldest)).map((m) => m.id)).toEqual([recent, sibling]);
+		},
+	);
 });
 
 describe('MessageDataRepository read scans maintain the bucket index', () => {

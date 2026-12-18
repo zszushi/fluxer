@@ -184,6 +184,8 @@ export class MessageRequestService {
 		channelId: ChannelID;
 		data: MessageRequest;
 		requestCache: RequestCache;
+		discordImportId?: MessageID;
+		discordImportLive?: boolean;
 	}): Promise<MessageResponse> {
 		if (!isPersonalNotesChannelId({userId: params.user.id, channelId: params.channelId})) {
 			assertTierAllows(params.user, TierGatedActions.MESSAGE, NO_TIER_CONTEXT);
@@ -194,6 +196,8 @@ export class MessageRequestService {
 			channelId: params.channelId,
 			data: params.data,
 			requestCache: params.requestCache,
+			discordImportId: params.discordImportId,
+			discordImportLive: params.discordImportLive,
 		});
 		const access = await this.channelService.messages.retrieval.getResponseAccessContext({
 			viewer: params.viewer,

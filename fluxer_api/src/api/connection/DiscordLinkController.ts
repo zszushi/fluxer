@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {createHmac} from 'node:crypto';
 import {Config} from '@app/api/Config';
+import {DiscordNativeController, revokeGrant, setGrant} from '@app/api/connection/DiscordNative';
 import {DefaultUserOnly, LoginRequired} from '@app/api/middleware/AuthMiddleware';
 import {RateLimitMiddleware} from '@app/api/middleware/RateLimitMiddleware';
 import {ConnectionRateLimitConfigs as rates} from '@app/api/rate_limit_configs/ConnectionRateLimitConfig';
@@ -14,6 +15,7 @@ import {z} from 'zod';
 const choice = z.strictObject({
 	discord: z.string().regex(/^\d{16,20}$/),
 	messages: z.boolean(),
+	as_self: z.boolean(),
 	history: z.boolean(),
 	reactions: z.boolean(),
 });
@@ -37,6 +39,7 @@ async function relay(key: string, action: string, payload: Record<string, unknow
 }
 
 export function DiscordLinkController(app: HonoApp) {
+	DiscordNativeController(app);
 	async function invoke(c: Context<HonoEnv>, action: string, body: Record<string, unknown> = {}) {
 		const key = options();
 		if (!key) return action === 'status' ? c.json({enabled: false}) : c.json({error: 'disabled'}, 404);
@@ -47,8 +50,16 @@ export function DiscordLinkController(app: HonoApp) {
 		const binding = createHmac('sha256', key).update(session.sessionIdHash).digest('hex');
 		c.header('Cache-Control', 'no-store');
 		try {
+			if (
+				action === 'confirm' &&
+				(body.messages !== body.as_self || (body.messages && !process.env.DISCORD_NATIVE_DIR))
+			)
+				return c.json({error: 'invalid_consent'}, 409);
+			if (action === 'remove' || (action === 'confirm' && !body.messages)) revokeGrant(user.id.toString());
 			const result = await relay(key, action, {...body, fluxer: user.id.toString(), binding});
 			if (result.error) return c.json({error: 'not_available'}, 409);
+			if (action === 'confirm' && body.messages && result.ok === true)
+				setGrant(user.id.toString(), String(body.discord), body.history === true);
 			return c.json(result);
 		} catch {
 			return c.json({error: 'bridge_unavailable'}, 503);

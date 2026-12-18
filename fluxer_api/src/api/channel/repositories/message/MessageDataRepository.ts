@@ -6,6 +6,7 @@ import {
 	advanceRow,
 	BatchBuilder,
 	deleteOneOrMany,
+	executeConditional,
 	fetchMany,
 	fetchOne,
 	upsertOne,
@@ -572,8 +573,9 @@ export class MessageDataRepository {
 		messageId: MessageID,
 		messageBucket: number,
 	): Promise<void> {
+		const channelBucket = BucketUtils.makeBucket(channelId);
+		const firstBucket = Math.min(channelBucket, messageBucket);
 		const always = {
-			created_bucket: BucketUtils.makeBucket(channelId),
 			has_messages: true,
 			updated_at: new Date(),
 		};
@@ -585,13 +587,13 @@ export class MessageDataRepository {
 				guard: {col: 'last_message_id', value: messageId},
 				set,
 				always,
-				insert: {channel_id: channelId, ...always, ...set},
+				insert: {channel_id: channelId, created_bucket: firstBucket, ...always, ...set},
 			},
 			async () => {
 				const state = await this.getChannelState(channelId);
 				const prev = state?.last_message_id ?? null;
 				const patch = {
-					created_bucket: Db.set(always.created_bucket),
+					...(state?.created_bucket == null ? {created_bucket: Db.set(firstBucket)} : {}),
 					has_messages: Db.set(always.has_messages),
 					updated_at: Db.set(always.updated_at),
 				};
@@ -606,6 +608,43 @@ export class MessageDataRepository {
 				return true;
 			},
 		);
+		// Historical imports may predate the channel. Keep the lower scan bound
+		// independent of last_message_id, including on subsequent sends and edits.
+		if (messageBucket < channelBucket) {
+			await this.includeHistoricalBucket(channelId, messageBucket);
+		}
+	}
+
+	private async includeHistoricalBucket(channelId: ChannelID, bucket: number): Promise<void> {
+		for (let attempt = 0; attempt < 8; attempt++) {
+			const state = await this.getChannelState(channelId);
+			if (state?.created_bucket == null) {
+				// Old partially populated rows lack this field. The index already
+				// contains the just-written bucket and may include earlier imports.
+				const [first] = await this.listBucketsAscFromIndex(channelId, {limit: 1});
+				await upsertOne(
+					ChannelState.patchByPk(
+						{channel_id: channelId},
+						{
+							created_bucket: Db.set(Math.min(first ?? bucket, bucket)),
+						},
+					),
+				);
+				return;
+			}
+			if (state.created_bucket <= bucket) return;
+			if (
+				await executeConditional(
+					ChannelState.conditionalPatchByPk(
+						{channel_id: channelId},
+						{created_bucket: Db.set(bucket)},
+						{created_bucket: state.created_bucket},
+					),
+				)
+			)
+				return;
+		}
+		throw new Error('Unable to extend the channel history range');
 	}
 
 	private async getChannelState(channelId: ChannelID): Promise<ChannelStateRow | null> {

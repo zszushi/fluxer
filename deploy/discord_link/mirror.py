@@ -137,6 +137,29 @@ def render(message, guild, channel, owner, reactions, parent=None, emojis=None):
     return payload
 
 
+def native_text(message, guild, channel, emojis, reactions, stickers):
+    """Original text and optional compact reaction counts. Never construct embeds."""
+    text = PRIVATE_LINK.sub("［元の投稿を参照］", message.content or "")
+    text = CUSTOM_EMOJI.sub(lambda m: emojis.get(m[2], f":{m[1]}:"), text)
+    text = IDENTIFIER.sub("［Discordメンション］", text)
+    text = re.sub(r"@(everyone|here)\b", r"＠\1", text)
+    suffix = ""
+    if reactions:
+        summary = "  ".join(f"{symbol} ×{n}" for symbol, n in sorted(reactions.items()))
+        suffix = "\n" + clip(summary, 300)
+    if (
+        message.attachments
+        or len(getattr(message, "stickers", [])) > len(stickers)
+        or clip(text + suffix, 2000) != text + suffix
+    ):
+        suffix += (
+            f"\nhttps://discord.com/channels/{guild}/{channel}/{snowflake(message.id)}"
+        )
+    limit = 2000 - len(suffix.encode("utf-16-le")) // 2
+    result = clip(text, limit) + suffix
+    return result if result.strip() or stickers else "［本文なし］"
+
+
 class Mirror:
     """All calls use a single event loop. The only source of consent is the owner's links table."""
 
@@ -144,6 +167,8 @@ class Mirror:
         self, bot, db: sqlite3.Connection, http: aiohttp.ClientSession, config: dict
     ):
         self.bot, self.db, self.http = bot, db, http
+        self.native_config = config
+        self.native = config.get("native_posts") is True
         self.guild = snowflake(config["discord_guild"])
         self.target = snowflake(config["fluxer_guild"])
         if not isinstance(config.get("static_bots", []), list):
@@ -151,6 +176,8 @@ class Mirror:
                 "static_bots must be a list of explicitly approved Discord bot IDs"
             )
         self.static = {snowflake(uid) for uid in config.get("static_bots", [])}
+        if self.native:
+            self.static.clear()
         self.destinations = {
             snowflake(src): snowflake(dst)
             for src, dst in config.get("target_channels", {}).items()
@@ -217,6 +244,21 @@ class Mirror:
             CREATE TABLE IF NOT EXISTS mirror_destinations(
                 hook TEXT PRIMARY KEY, destination TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS native_grants(discord TEXT PRIMARY KEY,fluxer TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS mirror_native_pending(
+                source TEXT PRIMARY KEY, channel TEXT, author TEXT, owner TEXT, destination TEXT, historical INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS mirror_old_targets(
+                source TEXT PRIMARY KEY, channel TEXT, hook TEXT, target TEXT, due REAL DEFAULT 0
+            );
+            -- Paused jobs cannot block unrelated work or be consumed until consent is renewed.
+            CREATE TEMP VIEW IF NOT EXISTS mirror_authorized AS
+            SELECT w.* FROM mirror_work w
+            LEFT JOIN mirror_messages m ON m.source=w.source
+            LEFT JOIN links l ON l.discord=COALESCE(m.author,w.author)
+            LEFT JOIN native_grants g ON g.discord=l.discord AND g.fluxer=l.fluxer
+            WHERE w.op='delete' OR (g.discord IS NOT NULL AND l.active=1 AND l.relay=1
+                AND (m.hook IS NULL OR m.hook LIKE 'native:%' OR l.history=1));
             -- A quick re-link must not cancel the previous withdrawal or replay pending work.
             CREATE TRIGGER IF NOT EXISTS mirror_revoke AFTER UPDATE OF active,relay ON links
             WHEN (OLD.active=1 AND NEW.active=0) OR (OLD.relay=1 AND NEW.relay=0)
@@ -277,6 +319,24 @@ class Mirror:
         ).fetchone()
         return snowflake(row[0]) if row and (not history or row[1]) else None
 
+    def _granted(self, author, owner):
+        return not self.native or bool(
+            self.db.execute(
+                "SELECT 1 FROM native_grants WHERE discord=? AND fluxer=?",
+                (author, owner),
+            ).fetchone()
+        )
+
+    def _destination(self, channel):
+        hook = self.channels[channel][1]
+        pinned = self.db.execute(
+            "SELECT destination FROM mirror_destinations WHERE hook=?", (hook,)
+        ).fetchone()
+        destination = self.destinations.get(channel) or (pinned[0] if pinned else None)
+        if not destination or (pinned and pinned[0] != destination):
+            raise MirrorError("missing or changed native destination")
+        return snowflake(destination)
+
     def _record(self, source):
         return self.db.execute(
             "SELECT channel,author,owner,target,hook,digest,historical FROM mirror_messages WHERE source=?",
@@ -309,7 +369,7 @@ class Mirror:
         permitted = (
             author in self.static if message.author.bot else self._linked(author)
         )
-        if permitted:
+        if permitted and self._granted(author, permitted):
             self._queue(str(message.id), str(message.channel.id), "send", author)
 
     async def _event(self, payload, source, op="refresh"):
@@ -392,7 +452,71 @@ class Mirror:
             if pinned[0] != destination:
                 raise MirrorError("webhook channel changed")
 
+    async def _cleanup_old(self):
+        # A confirmed native receipt and this work item commit in the same transaction.
+        for source, channel, hook, target in self.db.execute(
+            "SELECT source,channel,hook,target FROM mirror_old_targets WHERE due<=? LIMIT 6",
+            (time.time(),),
+        ).fetchall():
+            try:
+                if channel not in self.channels or self.channels[channel][1] != hook:
+                    raise MirrorError("original webhook required for cleanup")
+                await self._api(channel, "DELETE", target)
+            except MirrorError as error:
+                self._error("cleanup", error)
+                with self.db:
+                    self.db.execute(
+                        "UPDATE mirror_old_targets SET due=? WHERE source=?",
+                        (time.time() + 30, source),
+                    )
+            else:
+                with self.db:
+                    self.db.execute(
+                        "DELETE FROM mirror_old_targets WHERE source=?", (source,)
+                    )
+
+    async def _native_call(self, payload):
+        from native_transport import deliver
+
+        response = await deliver(self.http, self.native_config, payload)
+        target = snowflake(response["id"])
+        if payload.get("target", target) != target:
+            raise MirrorError("mismatched native receipt")
+        return target
+
     async def _delete(self, source, row):
+        pending = self.db.execute(
+            "SELECT channel,author,owner,destination,historical FROM mirror_native_pending WHERE source=?",
+            (source,),
+        ).fetchone()
+        if pending:
+            channel, author, owner, dest, history = pending
+            await self._native_call(
+                {
+                    "op": "delete",
+                    "source": source,
+                    "channel": channel,
+                    "author": author,
+                    "owner": owner,
+                    "destination": dest,
+                    "historical": bool(history),
+                }
+            )
+        if row and row[4].startswith("native:"):
+            channel, author, owner, target, hook, _, history = row
+            await self._native_call(
+                {
+                    "op": "delete",
+                    "source": source,
+                    "channel": channel,
+                    "author": author,
+                    "owner": owner,
+                    "destination": hook[7:],
+                    "target": target,
+                    "historical": bool(history),
+                }
+            )
+            row = None
         if row:
             channel, _, _, target, hook, _, _ = row
             if channel not in self.channels or self.channels[channel][1] != hook:
@@ -400,6 +524,9 @@ class Mirror:
             await self._api(channel, "DELETE", target)
         with self.db:
             self.db.execute("DELETE FROM mirror_messages WHERE source=?", (source,))
+            self.db.execute(
+                "DELETE FROM mirror_native_pending WHERE source=?", (source,)
+            )
             self.db.execute("DELETE FROM mirror_reactors WHERE source=?", (source,))
             self.db.execute("DELETE FROM mirror_emoji_refs WHERE source=?", (source,))
 
@@ -441,8 +568,9 @@ class Mirror:
         allowed = {
             str(row[0])
             for row in self.db.execute(
-                "SELECT discord FROM links WHERE active=1 AND relay=1 AND reactions=1"
+                "SELECT discord,fluxer FROM links WHERE active=1 AND relay=1 AND reactions=1"
             )
+            if self._granted(row[0], row[1])
         }
         actors, counts = set(), Counter()
         if not allowed:
@@ -471,12 +599,22 @@ class Mirror:
     async def _refresh(self, source, channel, author=None, *, history=False):
         """Re-fetch from Discord for every update. Never trust stale event/search content."""
         row = self._record(source)
+        destination = self._destination(channel) if self.native else None
+        hook = "native:" + destination if destination else self.channels[channel][1]
+        migrating = bool(row and self.native and not row[4].startswith("native:"))
         if row:
-            if row[0] != channel or row[4] != self.channels[channel][1]:
+            if row[0] != channel or row[4] != (
+                self.channels[channel][1] if migrating else hook
+            ):
                 raise MirrorError("destination changed")
-            author, history = row[1], bool(row[6])
+            author, history = row[1], bool(row[6]) or migrating
         if not author:
             return
+        if self.native and (
+            not self._granted(author, self._linked(author))
+            or (migrating and not self._linked(author, history=True))
+        ):
+            raise MirrorError("awaiting native posting consent")
         owner = (
             "bot" if author in self.static else self._linked(author, history=history)
         )
@@ -510,7 +648,7 @@ class Mirror:
             return
         ref = getattr(message.reference, "message_id", None)
         parent = self._record(str(ref)) if ref else None
-        if parent and (parent[0] != channel or parent[4] != self.channels[channel][1]):
+        if parent and (parent[0] != channel or parent[4] != hook):
             parent = None
         emojis = self._emoji_map()
         refs = (
@@ -519,20 +657,30 @@ class Mirror:
             else set()
         )
         counts, actors = await self._counts(message, emojis, refs)
-        data = render(
-            message,
-            self.guild,
-            channel,
-            owner,
-            counts,
-            parent[3] if parent else None,
-            emojis,
-        )
-        editable = {key: data[key] for key in ("content", "embeds", "allowed_mentions")}
+        if self.native:
+            stickers = self._sticker_ids(message)
+            editable = {
+                "content": native_text(
+                    message, self.guild, channel, emojis, counts, stickers
+                )
+            }
+        else:
+            data = render(
+                message,
+                self.guild,
+                channel,
+                owner,
+                counts,
+                parent[3] if parent else None,
+                emojis,
+            )
+            editable = {
+                key: data[key] for key in ("content", "embeds", "allowed_mentions")
+            }
         digest = hashlib.sha256(
             json.dumps(editable, sort_keys=True).encode()
         ).hexdigest()
-        if not row or digest != row[5]:
+        if not self.native and (not row or digest != row[5]):
             await self._verify(channel)
         if self.db.execute(
             "SELECT 1 FROM mirror_work WHERE source=? AND op='delete'", (source,)
@@ -540,15 +688,60 @@ class Mirror:
             return
         if owner != "bot" and self._linked(author, history=history) != owner:
             return await self._delete(source, row)
+        if not self._granted(author, owner):
+            raise MirrorError("native posting consent changed")
         if any(
-            not self.db.execute(
+            not self._granted(actor, self._linked(actor))
+            or not self.db.execute(
                 "SELECT 1 FROM links WHERE discord=? AND active=1 AND relay=1 AND reactions=1",
                 (actor,),
             ).fetchone()
             for actor in actors
         ):
             raise MirrorError("reaction consent changed")
-        if row:
+        if self.native:
+            payload = {
+                "op": "create",
+                "source": source,
+                "channel": channel,
+                "author": author,
+                "owner": owner,
+                "destination": destination,
+                "historical": history,
+                **editable,
+            }
+            if row and not migrating:
+                target = row[3]
+                if digest != row[5]:
+                    await self._native_call({**payload, "op": "edit", "target": target})
+            else:
+                if stickers:
+                    payload["sticker_ids"] = stickers
+                if parent:
+                    payload["reply"] = parent[3]
+                # Persist identity before sending. On timeout the server can resolve or
+                # remove the uncertain post by its immutable Discord source key alone.
+                with self.db:
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO mirror_native_pending VALUES(?,?,?,?,?,?)",
+                        (source, channel, author, owner, destination, int(history)),
+                    )
+                    receipt = self.db.execute(
+                        "SELECT channel,author,owner,destination,historical FROM mirror_native_pending WHERE source=?",
+                        (source,),
+                    ).fetchone()
+                    if tuple(receipt) != (
+                        channel,
+                        author,
+                        owner,
+                        destination,
+                        int(history),
+                    ):
+                        raise MirrorError("pending native identity changed")
+                target = await self._native_call(payload)
+                if migrating and target == row[3]:
+                    raise MirrorError("native receipt references legacy post")
+        elif row:
             target = row[3]
             if digest != row[5]:
                 result = await self._api(channel, "PATCH", target, editable)
@@ -579,6 +772,15 @@ class Mirror:
                         raise
             target = snowflake(result["id"])
         with self.db:
+            if migrating:
+                self.db.execute(
+                    "INSERT INTO mirror_old_targets(source,channel,hook,target) VALUES(?,?,?,?)",
+                    (source, channel, row[4], row[3]),
+                )
+            if self.native:
+                self.db.execute(
+                    "DELETE FROM mirror_native_pending WHERE source=?", (source,)
+                )
             self.db.execute(
                 "INSERT OR REPLACE INTO mirror_messages VALUES (?,?,?,?,?,?,?,?,?)",
                 (
@@ -587,7 +789,7 @@ class Mirror:
                     author,
                     owner,
                     target,
-                    self.channels[channel][1],
+                    hook,
                     digest,
                     int(history),
                     time.time_ns(),
@@ -606,6 +808,8 @@ class Mirror:
 
     async def _history(self, author, owner, channel, cursor):
         """One author, one exact channel, one page. A cursor advances only on durable enqueue."""
+        if not self._granted(author, owner):
+            return 60
         live_only = owner != "bot" and self._linked(author, history=True) != owner
         if live_only:
             floor = self._grant_floor(owner)
@@ -635,7 +839,9 @@ class Mirror:
             "doing_deep_historical_index"
         ):
             return max(10, float(response.get("retry_after", 0)))
-        if owner != "bot" and self._linked(author, history=not live_only) != owner:
+        if not self._granted(author, owner) or (
+            owner != "bot" and self._linked(author, history=not live_only) != owner
+        ):
             return 60
         if not self.db.execute(
             "SELECT 1 FROM mirror_cursor WHERE author=? AND owner=? AND channel=? AND last IS ?",
@@ -737,7 +943,11 @@ class Mirror:
             }
             # Keep an unfinished post-consent gap scan until it returns an empty page.
             for d, f, c in cursors - eligible:
-                if self.has_consent and c in self.channels and self._linked(d) == f:
+                if (
+                    (self.has_consent or (self.native and not self._granted(d, f)))
+                    and c in self.channels
+                    and self._linked(d) == f
+                ):
                     eligible.add((d, f, c))
             self.db.executemany(
                 "DELETE FROM mirror_cursor WHERE author=? AND owner=? AND channel=?",
@@ -753,17 +963,32 @@ class Mirror:
                 LEFT JOIN links l ON r.actor=l.discord AND l.active=1 AND l.relay=1 AND l.reactions=1
                 WHERE l.discord IS NULL
             """)
-            self.db.execute("""
+            if self.native:
+                self.db.execute("""
+                    INSERT INTO mirror_work(source,channel,author,op)
+                    SELECT m.source,m.channel,m.author,'migration' FROM mirror_messages m
+                    JOIN links l ON l.discord=m.author AND l.fluxer=m.owner
+                    JOIN native_grants g ON g.discord=l.discord AND g.fluxer=l.fluxer
+                    WHERE m.hook NOT LIKE 'native:%' AND l.active=1 AND l.relay=1 AND l.history=1
+                    ON CONFLICT(source) DO UPDATE SET op='migration' WHERE op NOT IN ('migration','delete')
+                """)
+            self.db.execute(
+                """
                 INSERT INTO mirror_work(source, channel, op)
                 SELECT m.source, m.channel, 'delete' FROM mirror_messages m
                 LEFT JOIN links l ON m.author=l.discord AND m.owner=l.fluxer AND l.active=1 AND l.relay=1
-                WHERE m.owner!='bot' AND (l.discord IS NULL OR (m.historical=1 AND l.history!=1))
+                LEFT JOIN native_grants g ON g.discord=l.discord AND g.fluxer=l.fluxer
+                WHERE m.owner!='bot' AND (l.discord IS NULL OR
+                    (m.historical=1 AND l.history!=1 AND
+                     (?=0 OR (m.hook LIKE 'native:%' AND g.discord IS NOT NULL))))
                 ON CONFLICT(source) DO UPDATE SET op='delete'
-            """)
+            """,
+                (self.native,),
+            )
             for (author,) in self.db.execute(
                 "SELECT DISTINCT author FROM mirror_messages WHERE owner='bot'"
             ):
-                if author not in self.static:
+                if not self.native and author not in self.static:
                     self.db.execute(
                         """
                         INSERT INTO mirror_work(source,channel,op)
@@ -792,7 +1017,11 @@ class Mirror:
             return
         async with self.lock:
             self._reconcile()
-            pending = self.db.execute("SELECT count(*) FROM mirror_work").fetchone()[0]
+            pending = self.db.execute(
+                "SELECT count(*) FROM mirror_authorized"
+                if self.native
+                else "SELECT count(*) FROM mirror_work"
+            ).fetchone()[0]
             if (
                 pending < HISTORY_BATCH * 2
                 and not self.db.execute(
@@ -803,9 +1032,10 @@ class Mirror:
                 searches = self.db.execute(
                     """
                     SELECT author,owner,channel,last FROM mirror_cursor WHERE due<=?
+                    AND (?=0 OR EXISTS(SELECT 1 FROM native_grants g WHERE g.discord=author AND g.fluxer=owner))
                     ORDER BY due,rowid LIMIT 1
                 """,
-                    (time.time(),),
+                    (time.time(), self.native),
                 ).fetchall()
                 for author, owner, channel, cursor in searches:
                     try:
@@ -829,16 +1059,17 @@ class Mirror:
             work = self.db.execute(
                 """
                 SELECT source,channel,author,op,revision FROM mirror_work WHERE due<=?
+                AND (?=0 OR source IN (SELECT source FROM mirror_authorized))
                 ORDER BY CASE op WHEN 'delete' THEN 0 WHEN 'refresh' THEN 1
-                    WHEN 'history' THEN 3 WHEN 'audit' THEN 4 ELSE 2 END, length(source),source LIMIT 25
+                    WHEN 'history' THEN 3 WHEN 'migration' THEN 3 WHEN 'audit' THEN 4 ELSE 2 END, length(source),source LIMIT 25
             """,
-                (time.time(),),
+                (time.time(), self.native),
             ).fetchall()
             budget = HISTORY_BATCH
             for source, channel, author, op, revision in work:
                 if time.monotonic() < self.retry_at:
                     break
-                if op == "history":
+                if op in ("history", "migration"):
                     if not budget:
                         continue
                     if budget < HISTORY_BATCH:
@@ -877,3 +1108,4 @@ class Mirror:
                             "DELETE FROM mirror_work WHERE source=? AND revision=?",
                             (source, revision),
                         )
+            await self._cleanup_old()

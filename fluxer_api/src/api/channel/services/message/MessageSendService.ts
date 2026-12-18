@@ -665,6 +665,8 @@ export class MessageSendService {
 		data,
 		requestCache,
 		forumStarter,
+		discordImportId,
+		discordImportLive,
 	}: {
 		user: User;
 		viewer: ThreadViewer;
@@ -672,12 +674,28 @@ export class MessageSendService {
 		data: MessageRequest;
 		requestCache: RequestCache;
 		forumStarter?: {parentAuth: AuthenticatedChannel};
+		// Supplied only by the authenticated importer. Never accept these fields in MessageRequest.
+		discordImportId?: MessageID;
+		discordImportLive?: boolean;
 	}): Promise<SendMessageResult> {
 		const authChannel = await this.deps.channelAuthService.getChannelAuthenticated({
 			userId: user.id,
 			viewer,
 			channelId,
 		});
+		const importing = discordImportId !== undefined;
+		const {channel, guild, member} = authChannel;
+		if (importing && (!guild || channel.type !== ChannelTypes.GUILD_TEXT || forumStarter || user.isBot)) {
+			throw new MissingPermissionsError();
+		}
+		// Discord and Fluxer use the same epoch and timestamp shift. Retain all 22 low
+		// bits too, so simultaneous source messages keep their order. Never publish an
+		// older insert as the latest live message or acknowledge it on the user's behalf.
+		const backfill =
+			importing &&
+			(!discordImportLive ||
+				snowflakeToDate(discordImportId).getTime() < Date.now() - 120_000 ||
+				(channel.lastMessageId != null && discordImportId <= channel.lastMessageId));
 		if (!user.isBot && user.id !== SYSTEM_USER_ID && !(user.flags & UserFlags.HAS_SESSION_STARTED)) {
 			throw InputValidationError.fromCode('content', ValidationErrorCodes.MUST_START_SESSION_BEFORE_SENDING);
 		}
@@ -686,7 +704,6 @@ export class MessageSendService {
 			return {message, authChannel};
 		}
 		assertAccountNotLimited(user);
-		const {channel, guild, member} = authChannel;
 		if (
 			(channel.type === ChannelTypes.DM || channel.type === ChannelTypes.GROUP_DM) &&
 			user.id !== SYSTEM_USER_ID &&
@@ -718,7 +735,7 @@ export class MessageSendService {
 		});
 		return this.deps.operationsHelpers.sendOncePerNonce({
 			userId: user.id,
-			nonce: data.nonce,
+			nonce: importing ? undefined : data.nonce,
 			expectedChannelId: channelId,
 			existing: (message) => ({message, authChannel}),
 			send: (recordNonce) =>
@@ -764,8 +781,9 @@ export class MessageSendService {
 					const dmNsfwContextTask = startEarly(
 						guild ? Promise.resolve(undefined) : this.deps.persistenceService.resolveDmNsfwContext(channel, user.id),
 					);
+					const fixedId = forumStarter ? channelIdToMessageId(channel.id) : discordImportId;
 					const messageIdTask = startEarly(
-						forumStarter ? Promise.resolve(channelIdToMessageId(channel.id)) : this.generateMessageId(channel),
+						fixedId === undefined ? this.generateMessageId(channel) : Promise.resolve(fixedId),
 					);
 					const referenceContext = await referenceContextTask;
 					const {referencedMessage, referencedChannelGuildId, forwardSource} = referenceContext;
@@ -929,8 +947,16 @@ export class MessageSendService {
 						allowEmbeds: canEmbedLinks,
 						dmNsfwContext,
 						threadInsert: authChannel.thread !== undefined,
+						skipAuthorAck: importing,
+						skipDeferredEmbeds: backfill,
 					});
 					await recordNonce(messageId);
+					if (backfill) {
+						// A channel's initial bulk index reads the same history. Also submit
+						// the insert now in case an in-progress index already passed this ID.
+						this.deps.searchService.indexMessage(message, user.isBot);
+						return {message, authChannel};
+					}
 					this.cacheMentionChannels({
 						requestCache,
 						messageId,

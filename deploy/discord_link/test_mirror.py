@@ -518,3 +518,224 @@ async def test_silent_history_batch_leaves_budget_for_live(fx, monkeypatch):
     )
     await fx.m.sync()
     assert fx.t.posts == 9
+
+
+@pytest.fixture
+def native(fx, monkeypatch):
+    import sys
+
+    config = {**CONFIG, "native_posts": True, "target_channels": {"101": "202"}}
+    calls = []
+
+    async def send(http, c, payload):
+        assert http is fx.t and c is config
+        assert "embeds" not in payload
+        calls.append(payload)
+        return {"id": payload.get("target", str(1000 + int(payload["source"])))}
+
+    transport = NS(deliver=AsyncMock(side_effect=send))
+    monkeypatch.setitem(sys.modules, "native_transport", transport)
+
+    def restart():
+        return Mirror(fx.m.bot, fx.db, fx.t, config)
+
+    def grant(uid="300"):
+        fx.db.execute(
+            "INSERT INTO native_grants SELECT discord,fluxer FROM links WHERE discord=?",
+            (uid,),
+        )
+
+    return NS(
+        m=restart(),
+        restart=restart,
+        grant=grant,
+        calls=calls,
+        transport=transport,
+        send=send,
+    )
+
+
+@pytest.mark.asyncio
+async def test_native_waits_for_reconsent_including_history(fx, native):
+    fx.m.static.clear()
+    await fx.m.on_message(fx.message())
+    await fx.m.sync()
+    fx.db.execute("UPDATE links SET history=1 WHERE discord='300'")
+    fx.db.execute("INSERT INTO mirror_cursor VALUES('300','301','101','599',0)")
+    await fx.m.on_raw_message_edit(event())
+    fx.t.calls.clear()
+    fx.source.fetch_message.reset_mock()
+    await native.m.sync()
+    assert not fx.search.called and not fx.source.fetch_message.called
+    assert (
+        fx.db.execute("SELECT last FROM mirror_cursor WHERE author='300'").fetchone()[0]
+        == "599"
+    )
+    assert (
+        fx.db.execute("SELECT op FROM mirror_work WHERE source='600'").fetchone()[0]
+        == "refresh"
+    )
+    assert native.m._record("600")[3] == "801"
+    assert not native.calls and not fx.t.calls
+    native.grant()
+    fx.db.execute("UPDATE links SET history=0 WHERE discord='300'")
+    await native.m.sync()
+    assert native.m._record("600")[3] == "801" and not native.calls
+    fx.db.execute("UPDATE links SET history=1 WHERE discord='300'")
+    await native.m.sync()
+    assert native.calls == [
+        {
+            "op": "create",
+            "source": "600",
+            "channel": "101",
+            "author": "300",
+            "owner": "301",
+            "destination": "202",
+            "historical": True,
+            "content": "こんにちは",
+        }
+    ]
+    assert native.m._record("600")[3] == "1600"
+    assert [verb for verb, _, _ in fx.t.calls] == ["DELETE"]
+    assert fx.t.calls[-1][1].endswith("/messages/801")
+    await native.restart().sync()
+    assert len(native.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_native_legacy_retry_is_idempotent_after_lost_ack_and_cleanup_failure(
+    fx, native
+):
+    await fx.m.on_message(fx.message())
+    await fx.m.sync()
+    fx.t.calls.clear()
+    native.grant()
+    fx.db.execute("UPDATE links SET history=1 WHERE discord='300'")
+    native.transport.deliver.side_effect = ValueError("lost")
+    await native.m.sync()
+    assert native.m._record("600")[3] == "801" and not fx.t.calls
+    assert (
+        fx.db.execute("SELECT source FROM mirror_native_pending").fetchone()[0] == "600"
+    )
+    fx.db.execute("UPDATE mirror_work SET due=0")
+    native.transport.deliver.side_effect = native.send
+    old = fx.t.request
+    fx.t.request = lambda *args, **kw: FakeResponse({}, 503)
+    await native.restart().sync()
+    assert native.m._record("600")[3] == "1600"
+    assert fx.db.execute("SELECT target FROM mirror_old_targets").fetchone()[0] == "801"
+    assert not fx.db.execute("SELECT 1 FROM mirror_native_pending").fetchone()
+    fx.db.execute("UPDATE mirror_old_targets SET due=0")
+    fx.t.request = old
+    await native.restart().sync()
+    assert fx.t.calls[-1][0] == "DELETE" and fx.t.calls[-1][1].endswith("/801")
+    assert not fx.db.execute("SELECT 1 FROM mirror_old_targets").fetchone()
+    assert len(native.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_native_no_webhooks_or_bots_replies_stickers_and_text(fx, native):
+    native.grant()
+    native.grant("400")
+    fx.db.executescript("""
+        CREATE TABLE sticker_links(discord TEXT PRIMARY KEY,fluxer TEXT);
+        INSERT INTO sticker_links VALUES ('444','445');
+        CREATE TABLE emoji_links(discord TEXT PRIMARY KEY,fluxer TEXT,name TEXT,animated INTEGER);
+        INSERT INTO emoji_links VALUES ('701','702','blob',0);
+    """)
+    first = fx.message(
+        content="こんにちは <:foo:701>", reactions=[Reaction()], stickers=[NS(id=444)]
+    )
+    await native.m.on_message(first)
+    await native.m.on_message(
+        fx.message(601, reference=NS(message_id=600), attachments=[NS(url="secret")])
+    )
+    await native.m.on_message(fx.message(602, uid=555))
+    await native.m.on_message(fx.message(603, uid=401))
+    await native.m.sync()
+    assert len(native.calls) == 2
+    a, b = native.calls
+    assert a["content"] == "こんにちは <:blob:702>\n👍 ×1"
+    assert a["sticker_ids"] == ["445"] and not a["historical"]
+    assert (
+        b["reply"] == "1600"
+        and b["content"] == "こんにちは\nhttps://discord.com/channels/100/101/601"
+    )
+    first.content = "🌏" * 1500
+    await native.m.on_raw_message_edit(event())
+    await native.m.sync()
+    edited = native.calls[-1]
+    assert edited["op"] == "edit" and edited["target"] == "1600"
+    assert len(edited["content"].encode("utf-16-le")) <= 4000
+    assert edited["content"].endswith("https://discord.com/channels/100/101/600")
+    fx.db.execute("DELETE FROM native_grants")
+    await native.m.on_raw_message_delete(event())
+    await native.m.sync()
+    assert native.calls[-1]["op"] == "delete" and native.calls[-1]["target"] == "1600"
+    assert not fx.t.calls
+
+
+@pytest.mark.asyncio
+async def test_native_delete_lost_response_by_source(fx, native):
+    native.grant()
+    await native.m.on_message(fx.message())
+    native.transport.deliver.side_effect = ValueError("timeout")
+    await native.m.sync()
+    assert fx.db.execute("SELECT 1 FROM mirror_native_pending").fetchone()
+    native.transport.deliver.side_effect = native.send
+    fx.db.execute("UPDATE links SET relay=0 WHERE discord='300'")
+    fx.db.execute("DELETE FROM native_grants")
+    await native.restart().sync()
+    assert native.calls[-1]["op"] == "delete" and native.calls[-1]["source"] == "600"
+    assert "target" not in native.calls[-1] and not fx.t.calls
+    assert not fx.db.execute("SELECT 1 FROM mirror_native_pending").fetchone()
+
+
+@pytest.mark.asyncio
+async def test_native_legacy_optout_without_grant(fx, native):
+    await fx.m.on_message(fx.message())
+    await fx.m.sync()
+    fx.t.calls.clear()
+    fx.db.execute("UPDATE links SET relay=0 WHERE discord='300'")
+    await native.m.sync()
+    assert not native.calls
+    assert fx.t.calls[-1][0] == "DELETE"
+    assert not native.m._record("600")
+
+
+@pytest.mark.asyncio
+async def test_twenty_legacy_copies_migrate_once_across_restarts(
+    fx, native, monkeypatch
+):
+    monkeypatch.setattr("mirror.asyncio.sleep", AsyncMock())
+    for source in range(600, 620):
+        await fx.m.on_message(fx.message(source, reference=NS(message_id=source - 1)))
+    await fx.m.sync()
+    assert fx.t.posts == 20
+    fx.t.calls.clear()
+    fx.db.execute("UPDATE mirror_messages SET historical=1")
+    await native.m.on_raw_message_edit(event(614))
+    native.grant()
+    # Re-authorizing new posts alone must not erase or migrate previous history.
+    await native.m.sync()
+    assert not native.calls and not fx.t.calls
+    fx.db.execute("UPDATE links SET history=1 WHERE discord='300'")
+    for total in [6, 12, 18, 20, 20]:
+        await native.restart().sync()
+        assert len(native.calls) == total
+        assert len(fx.t.calls) == total
+        assert fx.db.execute("SELECT count(*) FROM mirror_messages").fetchone()[0] == 20
+        assert (
+            fx.db.execute(
+                "SELECT count(*) FROM mirror_messages WHERE hook='native:202'"
+            ).fetchone()[0]
+            == total
+        )
+    assert all(verb == "DELETE" for verb, _, _ in fx.t.calls)
+    assert {url.split("/")[-1] for _, url, _ in fx.t.calls} == {
+        str(t) for t in range(801, 821)
+    }
+    for offset, body in enumerate(native.calls):
+        assert body["source"] == str(600 + offset) and body["historical"]
+        if offset:
+            assert body["reply"] == str(1599 + offset)
