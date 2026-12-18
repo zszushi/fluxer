@@ -1,0 +1,413 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Run entirely offline. All identities, messages, and endpoints are fixtures."""
+
+import json
+import sqlite3
+from datetime import UTC, datetime
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
+
+import aiohttp
+import discord
+import pytest
+from mirror import Mirror, render
+
+CONFIG = {
+    "discord_guild": "100",
+    "fluxer_guild": "200",
+    "static_bots": ["555"],
+    "fluxer_url": "https://test.invalid",
+    "channels": {"101": "https://test.invalid/api/v1/webhooks/201/fake-token"},
+}
+
+
+class FakeResponse:
+    def __init__(self, data, status=200):
+        self.data, self.status, self.headers = data, status, {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    async def json(self):
+        return self.data
+
+
+class Transport:
+    def __init__(self):
+        self.calls = []
+        self.guild = "200"
+        self.channel = "202"
+        self.posts = 0
+
+    def request(self, method, endpoint, *, json, allow_redirects, timeout):
+        assert not allow_redirects and timeout.total <= 30
+        self.calls.append((method, endpoint, json))
+        if method == "GET":
+            return FakeResponse(
+                {"guild_id": self.guild, "id": "201", "channel_id": self.channel}
+            )
+        if method == "POST":
+            assert endpoint.endswith("?wait=true")
+            self.posts += 1
+            return FakeResponse({"id": str(800 + self.posts)})
+        if method == "PATCH":
+            return FakeResponse({"id": endpoint.split("/")[-1]})
+        assert method == "DELETE"
+        return FakeResponse(None, 204)
+
+
+class Reaction:
+    emoji = "👍"
+    burst_count = 1
+
+    async def users(self, *, limit, type):
+        assert limit is None
+        if type == discord.ReactionType.normal:
+            yield NS(id=400, bot=False)
+            yield NS(id=401, bot=False)
+            yield NS(id=555, bot=True)
+        else:
+            yield NS(id=400, bot=False)
+
+
+@pytest.fixture
+def fx():
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE links(discord TEXT PRIMARY KEY, fluxer TEXT UNIQUE, active INTEGER, history INTEGER, reactions INTEGER);
+        INSERT INTO links VALUES ('300','301',1,0,1), ('400','402',1,0,1), ('401','403',1,0,0);
+    """)
+    channel = NS(id=101, guild=NS(id=100))
+    messages = {}
+
+    def message(mid=600, uid=300, **override):
+        args = {
+            "id": mid,
+            "author": NS(id=uid, bot=uid == 555, display_name="ds-user"),
+            "guild": channel.guild,
+            "channel": channel,
+            "content": "こんにちは",
+            "reactions": [],
+            "webhook_id": None,
+            "is_system": lambda: False,
+            "attachments": [],
+            "reference": None,
+            "created_at": datetime(2025, 1, 2, 3, 4, 5, tzinfo=UTC),
+        }
+        messages[mid] = NS(**{**args, **override})
+        return messages[mid]
+
+    channel.fetch_message = AsyncMock(side_effect=lambda mid: messages[mid])
+    handlers = {}
+    bot = NS(
+        get_channel=lambda cid: channel if cid == 101 else None,
+        add_listener=lambda fn, event: handlers.update({event: fn}),
+        http=NS(request=AsyncMock(return_value={"messages": []})),
+    )
+    transport = Transport()
+    mirror = Mirror(bot, db, transport, CONFIG)
+    mirror.install()
+    yield NS(
+        m=mirror,
+        t=transport,
+        db=db,
+        message=message,
+        handlers=handlers,
+        source=channel,
+        search=bot.http.request,
+    )
+    db.close()
+
+
+def event(mid=600, **overrides):
+    return NS(**{"message_id": mid, "guild_id": 100, "channel_id": 101, **overrides})
+
+
+@pytest.mark.asyncio
+async def test_relay_edit_reply_and_delete(fx):
+    assert len(fx.handlers) == 11
+    first = fx.message(
+        content="@everyone <@300> テスト",
+        reactions=[Reaction()],
+        attachments=[NS(url="sensitive")],
+    )
+    await fx.handlers["on_message"](first)
+    await fx.handlers["on_message"](first)
+    await fx.handlers["on_message"](fx.message(601, reference=NS(message_id=600)))
+    await fx.m.sync()
+    assert fx.t.posts == 2
+    body, reply = [data for method, _, data in fx.t.calls if method == "POST"]
+    assert "@everyone" not in body["content"]
+    assert "<@300>" not in body["content"]
+    assert body["allowed_mentions"] == {"parse": [], "replied_user": False}
+    assert "sensitive" not in str(body)
+    card = body["embeds"][0]
+    assert card["url"] == "https://discord.com/channels/100/101/600"
+    assert card["timestamp"] == "2025-01-02T03:04:05Z"
+    assert "<@301>" == card["description"]
+    assert "👍 ×1" in card["footer"]["text"]
+    assert reply["message_reference"] == {"message_id": "801"}
+    assert not any("こんにちは" in line for line in fx.db.iterdump())
+    first.content = "訂正"
+    await fx.m.on_raw_message_edit(event())
+    await fx.m.sync()
+    method, path, edited = fx.t.calls[-1]
+    assert method == "PATCH" and path.endswith("/messages/801")
+    assert (
+        edited["content"] == "訂正"
+        and "username" not in edited
+        and "nonce" not in edited
+    )
+    first.reactions = []
+    await fx.handlers["on_raw_reaction_clear"](event())
+    await fx.m.sync()
+    assert "👍" not in str(fx.t.calls[-1])
+    await fx.handlers["on_raw_bulk_message_delete"](event(message_ids={600, 601}))
+    await fx.m.sync()
+    assert [call[0] for call in fx.t.calls[-2:]] == ["DELETE", "DELETE"]
+    assert not fx.m._record("600") and not fx.m._record("601")
+
+
+@pytest.mark.asyncio
+async def test_scope_opt_in_and_revoke(fx):
+    for msg in [
+        fx.message(uid=999),
+        fx.message(guild=None),
+        fx.message(guild=NS(id=999)),
+        fx.message(channel=NS(id=102)),
+        fx.message(webhook_id=1),
+        fx.message(is_system=lambda: True),
+    ]:
+        await fx.m.on_message(msg)
+    await fx.m.on_raw_message_edit(event())
+    await fx.m.sync()
+    assert not fx.t.calls and not fx.source.fetch_message.called
+    await fx.m.on_message(fx.message(reactions=[Reaction()]))
+    await fx.m.sync()
+    fx.db.execute("UPDATE links SET reactions=0 WHERE discord='400'")
+    await fx.m.sync()
+    assert fx.t.calls[-1][0] == "PATCH" and "👍" not in str(fx.t.calls[-1])
+    fx.db.execute("UPDATE links SET active=0 WHERE discord='300'")
+    await fx.m.sync()
+    assert fx.t.calls[-1][0] == "DELETE"
+    assert fx.m._record("600") is None
+
+
+@pytest.mark.asyncio
+async def test_author_only_search_resume_and_withdrawal(fx):
+    fx.db.execute("UPDATE links SET history=1 WHERE discord='300'")
+    # Disable static bots in this fixture so only the consenting author is queried.
+    fx.m.static.clear()
+    fx.message(601)
+    fx.message(602)
+
+    def hit(mid, uid="300", channel="101"):
+        return [
+            {
+                "id": str(mid),
+                "author": {"id": uid},
+                "channel_id": channel,
+                "content": "stale",
+            }
+        ]
+
+    fx.search.return_value = {
+        "messages": [hit(602), hit(603, "401"), hit(604, channel="102"), hit(601)]
+    }
+    await fx.m.sync()
+    (route,) = fx.search.call_args.args
+    assert route.url.endswith("/guilds/100/messages/search")
+    params = fx.search.call_args.kwargs["params"]
+    assert (
+        params["author_id"] == "300"
+        and params["channel_id"] == "101"
+        and params["sort_order"] == "asc"
+    )
+    assert [a.args[0] for a in fx.source.fetch_message.call_args_list] == [601, 602]
+    assert "stale" not in str(fx.t.calls)
+    new = Mirror(fx.m.bot, fx.db, fx.t, {**CONFIG, "static_bots": []})
+    await new.sync()
+    assert fx.search.call_args.kwargs["params"]["min_id"] == "602"
+    assert fx.t.posts == 2
+    fx.db.execute("UPDATE links SET history=0")
+    await new.sync()
+    assert fx.db.execute("SELECT count(*) FROM mirror_cursor").fetchone()[0] == 0
+    assert not new._record("601") and not new._record("602")
+
+
+@pytest.mark.asyncio
+async def test_static_bot_excludes_interactions_and_secrets(fx):
+    msg = fx.message(
+        uid=555,
+        content="案内 https://example.com/captcha?id=abc 認証コード: 445001",
+        components=["secret"],
+        embeds=["secret"],
+        attachments=[NS(url="secret")],
+    )
+    await fx.m.on_message(msg)
+    await fx.m.sync()
+    result = fx.t.calls[-1][2]
+    assert result["content"].startswith("案内")
+    assert all(
+        item not in str(result)
+        for item in ("example.com", "secret", "445001", "components")
+    )
+    assert "操作不可" in str(result)
+    fx.m.static.clear()
+    await fx.m.sync()
+    assert fx.t.calls[-1][0] == "DELETE"
+
+
+@pytest.mark.asyncio
+async def test_destination_verification_and_safe_errors(fx, caplog):
+    for url in [
+        "http://test.invalid/api/webhooks/2/x",
+        "https://evil.invalid/api/webhooks/2/x",
+        "https://test.invalid/api/webhooks/2/x?wait=false",
+        "https://test.invalid/api/webhooks/2/../target",
+    ]:
+        with pytest.raises(ValueError):
+            Mirror(fx.m.bot, fx.db, fx.t, {**CONFIG, "channels": {"101": url}})
+    fx.t.guild = "999"
+    await fx.m.on_message(fx.message())
+    await fx.m.sync()
+    assert fx.t.posts == 0
+    fx.db.execute("UPDATE mirror_work SET due=0")
+    fx.t.request = lambda *a, **k: (_ for _ in ()).throw(
+        aiohttp.ClientError("fake-token")
+    )
+    await fx.m.sync()
+    assert "fake-token" not in caplog.text
+    assert fx.db.execute("SELECT count(*) FROM mirror_work").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_delete_before_flush_and_after_restart(fx):
+    await fx.m.on_message(fx.message())
+    await fx.m.on_raw_message_delete(event())
+    await fx.m.sync()
+    assert not fx.t.calls
+    await fx.m.on_message(fx.message(607))
+    await fx.m.sync()
+    fx.source.fetch_message.side_effect = discord.NotFound(
+        NS(status=404, reason="missing"), {"code": 10008, "message": "Unknown Message"}
+    )
+    fx.db.execute("UPDATE mirror_messages SET checked=0")
+    await fx.m.sync()
+    assert fx.t.calls[-1][0] == "DELETE"
+
+
+def test_long_unicode_message_and_private_links(fx):
+    message = fx.message(content="🌊" * 2000)
+    result = render(message, "100", "101", "301", {})
+    assert (
+        result["content"] is None
+        and result["embeds"][1]["description"] == message.content
+    )
+    message.content = "https://cdn.discordapp.com/attachments/123/456/name?hm=secret"
+    assert "secret" not in json.dumps(render(message, "100", "101", "301", {}))
+
+
+@pytest.mark.asyncio
+async def test_emoji_mapping_for_message_and_reaction(fx):
+    fx.db.executescript("""
+        CREATE TABLE emoji_links(discord TEXT PRIMARY KEY,fluxer TEXT NOT NULL,name TEXT NOT NULL,animated INTEGER NOT NULL);
+        INSERT INTO emoji_links VALUES ('700','701','wave',1);
+    """)
+    react = Reaction()
+    react.emoji = NS(id=700, name="old_wave")
+    await fx.m.on_message(
+        fx.message(content="<:old_wave:700> <a:unlinked:999>", reactions=[react])
+    )
+    await fx.m.sync()
+    body = fx.t.calls[-1][2]
+    assert body["content"] == "<a:wave:701> :unlinked:"
+    assert "<a:wave:701> ×1" in body["embeds"][0]["description"]
+    fx.db.execute("INSERT INTO emoji_links VALUES('999','998','now_linked',0)")
+    await fx.m.sync()
+    assert fx.t.calls[-1][0] == "PATCH"
+    assert fx.t.calls[-1][2]["content"] == "<a:wave:701> <:now_linked:998>"
+    assert fx.t.posts == 1
+    fx.db.execute("DELETE FROM emoji_links")
+    await fx.m.sync()
+    assert fx.t.calls[-1][2]["content"] == ":old_wave: :unlinked:"
+    await fx.m.on_raw_message_delete(event())
+    await fx.m.sync()
+    assert not fx.db.execute("SELECT 1 FROM mirror_emoji_refs").fetchall()
+
+
+@pytest.mark.asyncio
+async def test_channel_move_does_not_leak_messages(fx):
+    await fx.m.on_message(fx.message())
+    await fx.m.sync()
+    fx.t.channel = "999"
+    await fx.m.on_message(fx.message(601))
+    await fx.m.sync()
+    assert fx.t.posts == 1
+    assert fx.m._record("601") is None
+    assert fx.db.execute("SELECT count(*) FROM mirror_work").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_rapid_relink_still_purges(fx):
+    await fx.m.on_message(fx.message())
+    await fx.m.sync()
+    await fx.m.on_message(fx.message(601))
+    with fx.db:
+        fx.db.execute("UPDATE links SET active=0 WHERE discord='300'")
+        fx.db.execute("UPDATE links SET active=1 WHERE discord='300'")
+    await fx.m.sync()
+    assert fx.t.posts == 1 and fx.t.calls[-1][0] == "DELETE"
+    assert not fx.m._record("600")
+    assert not fx.db.execute("SELECT 1 FROM mirror_work").fetchall()
+
+
+@pytest.mark.asyncio
+async def test_change_during_network_call_not_lost(fx):
+    await fx.m.on_message(fx.message())
+    old = fx.m._api
+
+    async def handler(channel, method, *args, **kwargs):
+        if method == "POST":
+            await fx.m.on_raw_message_delete(event())
+        return await old(channel, method, *args, **kwargs)
+
+    fx.m._api = handler
+    await fx.m.sync()
+    assert fx.t.posts == 1
+    await fx.m.sync()
+    assert fx.t.calls[-1][0] == "DELETE"
+    assert fx.m._record("600") is None
+
+
+@pytest.mark.asyncio
+async def test_reconnect_catchup_never_reads_pre_consent_history(fx):
+    fx.db.executescript("""
+        CREATE TABLE consent(fluxer TEXT PRIMARY KEY, granted INTEGER);
+        INSERT INTO consent VALUES('301', 1735689600);
+        INSERT INTO mirror_heartbeat VALUES(1, 1735689500);
+    """)
+    relay = Mirror(fx.m.bot, fx.db, fx.t, {**CONFIG, "static_bots": []})
+    floor = discord.utils.time_snowflake(datetime(2025, 1, 1, 0, 0, 1, tzinfo=UTC)) - 1
+    old, fresh = floor - 10, floor + 10
+    fx.message(fresh)
+    await relay.on_message(fx.message(old))
+    fx.search.return_value = {
+        "messages": [
+            [{"id": str(mid), "channel_id": "101", "author": {"id": "300"}}]
+            for mid in (old, fresh)
+        ]
+    }
+    await relay.sync()
+    assert fx.search.call_args.kwargs["params"]["min_id"] == str(floor)
+    assert fx.t.posts == 1 and relay._record(str(fresh))
+    assert not relay._record(str(old))
+    fx.search.return_value = {"messages": []}
+    await relay.sync()
+    assert not fx.db.execute("SELECT 1 FROM mirror_cursor").fetchone()
+    await relay.sync()
+    assert fx.search.call_count == 2

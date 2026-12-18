@@ -26,7 +26,7 @@ import GatewaySessions from '@app/features/gateway/transport/GatewaySessionPool'
 import * as InboxCommands from '@app/features/inbox/commands/InboxCommands';
 import type {InboxTab} from '@app/features/inbox/state/Inbox';
 import SelectedChannel from '@app/features/navigation/state/SelectedChannel';
-import {navigateToLinkedUserProfile} from '@app/features/navigation/utils/DeepLinkUtils';
+import {handleDeepLinkUrl, navigateToLinkedUserProfile} from '@app/features/navigation/utils/DeepLinkUtils';
 import {getDefaultLandingPath} from '@app/features/navigation/utils/DefaultLandingUtils';
 import * as RouterUtils from '@app/features/navigation/utils/RouterUtils';
 import {createNamedLoadableComponent} from '@app/features/platform/components/loadable/LoadableComponent';
@@ -165,6 +165,20 @@ const appLayoutRoute = createRoute({
 	layout: ({children}) => (
 		<ProtectedAppLayout data-flx="app.router.app-routes.layout.protected-app-layout">{children}</ProtectedAppLayout>
 	),
+});
+// A regular HTTPS link can be opened from the official apps in the self-hosted web client.
+// Opening the panel never starts OAuth, changes the profile or grants permission to import.
+const discordLinkRoute = createRoute({
+	getParentRoute: () => appLayoutRoute,
+	id: 'discordLink',
+	path: '/discord-link',
+	component: () => {
+		useEffect(() => {
+			RouterUtils.replaceWith(Routes.ME);
+			if (RuntimeConfig.isSelfHosted()) handleDeepLinkUrl('fluxer://settings/user?tab=linked_accounts');
+		}, []);
+		return null;
+	},
 });
 const guildsLayoutRoute = createRoute({
 	getParentRoute: () => appLayoutRoute,
@@ -461,6 +475,7 @@ const threadPanelRoute = createRoute({
 	component: () => <ThreadPanelRoutePage data-flx="app.router.app-routes.thread-panel-route-page" />,
 });
 export const appRouteTree = appLayoutRoute.addChildren([
+	discordLinkRoute,
 	notificationsRoute,
 	youRoute,
 	userProfileRoute,

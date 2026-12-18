@@ -1,0 +1,16 @@
+# Merge with the Fluxer project using -f. Keep these files outside the build context.
+services:
+  fluxer:
+    env_file: ./link-secrets/link.env
+  discord-link:
+    image: localhost/fluxer-discord-link:1
+    restart: unless-stopped
+    env_file: ./link-secrets/link.env
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 384m
+    cpus: 0.5
+    volumes:
+      - ./link-secrets/config.json:/run/link/config.json:ro
+      - ./link-state:/state:rw

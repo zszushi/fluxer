@@ -38,6 +38,7 @@ import {VerifiedConnectionIcon} from '@app/features/ui/components/icons/Verified
 import {Spinner} from '@app/features/ui/components/Spinner';
 import {useDragAutoScroll} from '@app/features/ui/hooks/useDragAutoScroll';
 import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
+import {DiscordLinkPanel} from '@app/features/user/components/modals/tabs/DiscordLinkPanel';
 import styles from '@app/features/user/components/modals/tabs/LinkedAccountsTab.module.css';
 import {REMOVE_DESCRIPTOR} from '@app/features/user/components/settings_utils/section_registry/SharedDescriptors';
 import {
@@ -374,6 +375,7 @@ const LinkedAccountsTab: React.FC = observer(() => {
 	return (
 		<SettingsTabContainer data-flx="user.linked-accounts-tab.settings-tab-container">
 			<SettingsTabContent data-flx="user.linked-accounts-tab.settings-tab-content">
+				{RuntimeConfig.isSelfHosted() && <DiscordLinkPanel data-flx="user.linked-accounts-tab.discord-link" />}
 				<SettingsSection
 					id="connections"
 					title={i18n._(CONNECTIONS_DESCRIPTOR)}

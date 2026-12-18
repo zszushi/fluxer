@@ -1,0 +1,8 @@
+__pycache__/
+*.sqlite*
+*.json
+*.pem
+*.enc
+*.env
+.pytest_cache/
+.ruff_cache/

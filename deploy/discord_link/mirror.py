@@ -1,0 +1,837 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Opt-in Discord archive and one-way relay. Never reads a whole guild or saves message bodies."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import sqlite3
+import time
+from collections import Counter
+from datetime import UTC, datetime
+from urllib.parse import urlsplit
+
+import aiohttp
+import discord
+from discord.http import Route
+
+log = logging.getLogger(__name__)
+SNOWFLAKE = re.compile(r"[1-9][0-9]{0,19}")
+WEBHOOK = re.compile(r"/api(?:/v[0-9]+)?/webhooks/([1-9][0-9]{0,19})/[A-Za-z0-9._~-]+")
+# Never dereference user-supplied media, signed URLs, interaction URLs or webhook tokens.
+PRIVATE_LINK = re.compile(
+    r"https?://(?:cdn\.discordapp\.com|media\.discordapp\.net)/"
+    r"(?:ephemeral-)?attachments/\S+|https?://[^\s/]+/(?:api/(?:v\d+/)?)?webhooks/\S+",
+    re.IGNORECASE,
+)
+IDENTIFIER = re.compile(r"<(?:@!?|@&|#)\d+>")
+CUSTOM_EMOJI = re.compile(r"<a?:([A-Za-z0-9_]{2,32}):([1-9][0-9]{0,19})>")
+UNSAFE_BOT = re.compile(
+    r"https?://\S+|www\.\S+|\b[a-zA-Z0-9_-]{16,}(?:\.[a-zA-Z0-9_-]+)*\b|\b\d{4,}\b|"
+    r"(?:token|password|pin|passcode|secret|captcha|認証コード|パスワード)\s*[:=：]?\s*\S+",
+    re.IGNORECASE,
+)
+
+
+class MirrorError(Exception):
+    """Safe, non-secret failure reason."""
+
+
+def snowflake(value):
+    result = str(value)
+    if not SNOWFLAKE.fullmatch(result):
+        raise ValueError("Invalid Discord or Fluxer ID")
+    return result
+
+
+def clip(text, limit):
+    # Fluxer enforces UTF-16 lengths on some fields.
+    raw = text.encode("utf-16-le")
+    if len(raw) <= 2 * limit:
+        return text
+    return raw[: 2 * (limit - 1)].decode("utf-16-le", errors="ignore") + "…"
+
+
+def render(message, guild, channel, owner, reactions, parent=None, emojis=None):
+    """Build an attributed webhook. No native author impersonation or outgoing pings."""
+    bot = message.author.bot
+    author_name = getattr(message.author, "display_name", None) or message.author.name
+    name = re.sub(r"[\x00-\x1f\x7f@<>\u202a-\u202e\u2066-\u2069]", "", author_name)
+    text = PRIVATE_LINK.sub("［元の投稿を参照］", message.content or "")
+    if bot:
+        # Static snapshots only. No embeds, URLs, attachment data, controls or component payloads.
+        text = CUSTOM_EMOJI.sub(r":\1:", text)
+        text = UNSAFE_BOT.sub("［省略］", text)
+        if not text.strip():
+            text = "［Botの埋め込み・操作はDiscordで確認］"
+    else:
+        text = CUSTOM_EMOJI.sub(lambda m: (emojis or {}).get(m[2], f":{m[1]}:"), text)
+    text = IDENTIFIER.sub("［Discordメンション］", text)
+    text = re.sub(r"@(everyone|here)\b", r"＠\1", text)
+    jump = f"https://discord.com/channels/{guild}/{channel}/{snowflake(message.id)}"
+    extra = []
+    if message.attachments:
+        extra.append(f"添付 {len(message.attachments)}件")
+    if getattr(message, "stickers", None):
+        extra.append("スタンプ")
+    if getattr(message, "edited_at", None):
+        extra.append("編集済み")
+    if bot:
+        extra.append("Botの記録・操作不可")
+    card = {
+        "title": "Discordで開く" + (" · " + " · ".join(extra) if extra else ""),
+        "url": jump,
+        "timestamp": message.created_at.astimezone(UTC)
+        .isoformat()
+        .replace("+00:00", "Z"),
+        "color": 0x5865F2,
+        "footer": {
+            "text": "Discord · " + ("Bot" if bot else f"Fluxer ID {snowflake(owner)}")
+        },
+    }
+    # Use the linked identity as a non-notifying profile reference, separate from source text.
+    if not bot:
+        card["description"] = f"<@{owner}>"
+    if reactions:
+        summary = "   ".join(
+            f"{emoji} ×{count}" for emoji, count in sorted(reactions.items())
+        )
+        # Embed footers render as plain text. Custom emoji need Markdown in the description.
+        if CUSTOM_EMOJI.search(summary):
+            card["description"] = (
+                card.get("description", "") + "\n" + clip(summary, 850)
+            ).strip()
+        else:
+            card["footer"]["text"] += "   " + clip(summary, 850)
+    payload = {
+        "username": clip(
+            (name or "Discord") + (" · Discord Bot" if bot else " · Discord"), 80
+        ),
+        "content": text if text.strip() else None,
+        "embeds": [card],
+        "allowed_mentions": {"parse": [], "replied_user": False},
+        "nonce": "dc-" + snowflake(message.id),
+    }
+    # Discord Nitro messages can exceed Fluxer's default text length.
+    if len(text.encode("utf-16-le")) > 4000:
+        payload["content"] = None
+        # Splitting prevents custom replacements or UTF-16 surrogates exceeding field limits.
+        remainder = clip(text, 4800)
+        while remainder:
+            chunk = remainder[:2000]
+            if (
+                len(remainder) > len(chunk)
+                and chunk.rfind("<") > chunk.rfind(">")
+                and chunk.rfind("<") > 1900
+            ):
+                chunk = chunk[: chunk.rfind("<")]
+            payload["embeds"].append({"description": chunk})
+            remainder = remainder[len(chunk) :]
+    if parent:
+        payload["message_reference"] = {"message_id": snowflake(parent)}
+    return payload
+
+
+class Mirror:
+    """All calls use a single event loop. The only source of consent is the owner's links table."""
+
+    def __init__(
+        self, bot, db: sqlite3.Connection, http: aiohttp.ClientSession, config: dict
+    ):
+        self.bot, self.db, self.http = bot, db, http
+        self.guild = snowflake(config["discord_guild"])
+        self.target = snowflake(config["fluxer_guild"])
+        if not isinstance(config.get("static_bots", []), list):
+            raise TypeError(
+                "static_bots must be a list of explicitly approved Discord bot IDs"
+            )
+        self.static = {snowflake(uid) for uid in config.get("static_bots", [])}
+        self.destinations = {
+            snowflake(src): snowflake(dst)
+            for src, dst in config.get("target_channels", {}).items()
+        }
+        self.channels = {}
+        self.lock = asyncio.Lock()
+        self.retry_at = 0
+        self.has_consent = bool(
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='consent'"
+            ).fetchone()
+        )
+        self.online = True
+        self.recover = True
+        origin = urlsplit(config["fluxer_url"])
+        if (
+            origin.scheme != "https"
+            or not origin.hostname
+            or origin.username is not None
+            or origin.path.rstrip("/")
+            or origin.query
+            or origin.fragment
+        ):
+            raise ValueError("Fluxer must be an HTTPS origin")
+        for channel, hook in config["channels"].items():
+            url = urlsplit(hook)
+            match = WEBHOOK.fullmatch(url.path)
+            if (
+                not match
+                or (url.scheme, url.netloc) != (origin.scheme, origin.netloc)
+                or url.query
+                or url.fragment
+                or any(c.isspace() for c in hook)
+            ):
+                raise ValueError("Invalid Fluxer webhook destination")
+            self.channels[snowflake(channel)] = (hook, match[1])
+        if len({hook for _, hook in self.channels.values()}) != len(self.channels):
+            raise ValueError("Use a separate webhook per channel")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS mirror_messages(
+                source TEXT PRIMARY KEY, channel TEXT NOT NULL, author TEXT NOT NULL,
+                owner TEXT NOT NULL, target TEXT NOT NULL, hook TEXT NOT NULL,
+                digest TEXT NOT NULL, historical INTEGER NOT NULL, checked INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS mirror_author ON mirror_messages(author);
+            CREATE INDEX IF NOT EXISTS mirror_checked ON mirror_messages(checked);
+            CREATE TABLE IF NOT EXISTS mirror_work(
+                source TEXT PRIMARY KEY, channel TEXT NOT NULL, author TEXT,
+                op TEXT NOT NULL, due REAL NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS mirror_cursor(
+                author TEXT, owner TEXT, channel TEXT, last TEXT, due REAL,
+                PRIMARY KEY(author,owner,channel)
+            );
+            CREATE TABLE IF NOT EXISTS mirror_heartbeat(
+                id INTEGER PRIMARY KEY, last INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mirror_reactors(
+                source TEXT, actor TEXT, PRIMARY KEY(source,actor)
+            );
+            CREATE TABLE IF NOT EXISTS mirror_emoji_refs(
+                source TEXT, emoji TEXT, rendered TEXT NOT NULL, PRIMARY KEY(source,emoji)
+            );
+            CREATE TABLE IF NOT EXISTS mirror_destinations(
+                hook TEXT PRIMARY KEY, destination TEXT NOT NULL
+            );
+            -- A quick re-link must not cancel the previous withdrawal or replay pending work.
+            CREATE TRIGGER IF NOT EXISTS mirror_revoke AFTER UPDATE OF active ON links
+            WHEN OLD.active=1 AND NEW.active=0
+            BEGIN
+                UPDATE mirror_work SET op='delete',revision=revision+1,due=0 WHERE author=OLD.discord;
+                INSERT INTO mirror_work(source,channel,op)
+                SELECT source,channel,'delete' FROM mirror_messages WHERE author=OLD.discord
+                ON CONFLICT(source) DO UPDATE SET op='delete',revision=revision+1,due=0;
+                DELETE FROM mirror_cursor WHERE author=OLD.discord;
+            END;
+        """)
+
+    def install(self):
+        for event in (
+            "ready",
+            "resumed",
+            "disconnect",
+            "message",
+            "raw_message_edit",
+            "raw_message_delete",
+            "raw_bulk_message_delete",
+            "raw_reaction_add",
+            "raw_reaction_remove",
+            "raw_reaction_clear",
+            "raw_reaction_clear_emoji",
+        ):
+            callback = getattr(self, "on_" + event, self._reaction)
+            self.bot.add_listener(callback, "on_" + event)
+
+    async def on_disconnect(self):
+        self.online = False
+
+    async def on_ready(self):
+        self.online = self.recover = True
+
+    async def on_resumed(self):
+        # Discord replays gateway events when a session resumes.
+        self.online = True
+
+    def _grant_floor(self, owner):
+        if not self.has_consent:
+            return None
+        row = self.db.execute(
+            "SELECT granted FROM consent WHERE fluxer=?", (owner,)
+        ).fetchone()
+        if not row:
+            return None
+        # Consent timestamps have second granularity. Start after that second.
+        return (
+            discord.utils.time_snowflake(datetime.fromtimestamp(int(row[0]) + 1, UTC))
+            - 1
+        )
+
+    def _linked(self, author, *, history=False):
+        row = self.db.execute(
+            "SELECT fluxer,history FROM links WHERE discord=? AND active=1", (author,)
+        ).fetchone()
+        return snowflake(row[0]) if row and (not history or row[1]) else None
+
+    def _record(self, source):
+        return self.db.execute(
+            "SELECT channel,author,owner,target,hook,digest,historical FROM mirror_messages WHERE source=?",
+            (source,),
+        ).fetchone()
+
+    def _queue(self, source, channel, op, author=None):
+        with self.db:
+            self.db.execute(
+                """
+                INSERT INTO mirror_work(source,channel,op,author) VALUES (?,?,?,?)
+                ON CONFLICT(source) DO UPDATE SET revision=revision+1,due=0,op=CASE
+                    WHEN excluded.op='delete' THEN 'delete' ELSE op END
+            """,
+                (source, channel, op, author),
+            )
+
+    def _scope(self, guild, channel):
+        return str(guild) == self.guild and str(channel) in self.channels
+
+    async def on_message(self, message):
+        if (
+            not message.guild
+            or not self._scope(message.guild.id, message.channel.id)
+            or message.webhook_id
+            or message.is_system()
+        ):
+            return
+        author = str(message.author.id)
+        permitted = (
+            author in self.static if message.author.bot else self._linked(author)
+        )
+        if permitted:
+            self._queue(str(message.id), str(message.channel.id), "send", author)
+
+    async def _event(self, payload, source, op="refresh"):
+        if not self._scope(payload.guild_id, payload.channel_id):
+            return
+        source = str(source)
+        if (
+            self._record(source)
+            or self.db.execute(
+                "SELECT 1 FROM mirror_work WHERE source=?", (source,)
+            ).fetchone()
+        ):
+            self._queue(source, str(payload.channel_id), op)
+
+    async def on_raw_message_edit(self, payload):
+        await self._event(payload, payload.message_id)
+
+    async def on_raw_message_delete(self, payload):
+        await self._event(payload, payload.message_id, "delete")
+
+    async def on_raw_bulk_message_delete(self, payload):
+        for source in payload.message_ids:
+            await self._event(payload, source, "delete")
+
+    async def _reaction(self, payload):
+        await self._event(payload, payload.message_id)
+
+    async def _api(self, channel, method, message_id=None, payload=None):
+        hook, _ = self.channels[channel]
+        endpoint = hook + ("/messages/" + snowflake(message_id) if message_id else "")
+        if method == "POST":
+            endpoint += "?wait=true"
+        if time.monotonic() < self.retry_at:
+            raise MirrorError("rate limited")
+        try:
+            async with self.http.request(
+                method,
+                endpoint,
+                json=payload,
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=25),
+            ) as result:
+                if result.status == 429:
+                    delay = float(result.headers.get("Retry-After") or 5)
+                    self.retry_at = time.monotonic() + max(1, delay)
+                    raise MirrorError("rate limited")
+                if result.status == 404 and message_id:
+                    reason = await result.json()
+                    # A removed webhook cannot delete the old posts. Retain the mapping for manual recovery.
+                    if str(reason.get("code")) in ("UNKNOWN_MESSAGE", "10008"):
+                        return None
+                if not 200 <= result.status < 300:
+                    raise MirrorError(f"Fluxer HTTP {result.status}")
+                if result.status == 204:
+                    return None
+                return await result.json()
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            raise MirrorError("Fluxer unavailable") from None
+
+    async def _verify(self, channel):
+        value = await self._api(channel, "GET")
+        if (
+            str(value.get("guild_id")) != self.target
+            or str(value.get("id")) != self.channels[channel][1]
+        ):
+            raise MirrorError("webhook is outside the configured community")
+        # Fluxer webhooks can move without a token change. Never follow one elsewhere.
+        hook = self.channels[channel][1]
+        destination = snowflake(value["channel_id"])
+        if self.destinations.get(channel, destination) != destination:
+            raise MirrorError("webhook is outside the configured channel")
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO mirror_destinations VALUES (?,?)",
+                (hook, destination),
+            )
+            pinned = self.db.execute(
+                "SELECT destination FROM mirror_destinations WHERE hook=?", (hook,)
+            ).fetchone()
+            if pinned[0] != destination:
+                raise MirrorError("webhook channel changed")
+
+    async def _delete(self, source, row):
+        if row:
+            channel, _, _, target, hook, _, _ = row
+            if channel not in self.channels or self.channels[channel][1] != hook:
+                raise MirrorError("original webhook required for cleanup")
+            await self._api(channel, "DELETE", target)
+        with self.db:
+            self.db.execute("DELETE FROM mirror_messages WHERE source=?", (source,))
+            self.db.execute("DELETE FROM mirror_reactors WHERE source=?", (source,))
+            self.db.execute("DELETE FROM mirror_emoji_refs WHERE source=?", (source,))
+
+    def _emoji_map(self):
+        if not self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='emoji_links'"
+        ).fetchone():
+            return {}
+        return {
+            str(source): f"<{'a' if animated else ''}:{name}:{snowflake(target)}>"
+            for source, target, name, animated in self.db.execute(
+                "SELECT discord,fluxer,name,animated FROM emoji_links"
+            )
+            if re.fullmatch(r"[a-zA-Z0-9_]{2,32}", name)
+        }
+
+    async def _counts(self, message, emojis, refs):
+        allowed = {
+            str(row[0])
+            for row in self.db.execute(
+                "SELECT discord FROM links WHERE active=1 AND reactions=1"
+            )
+        }
+        actors, counts = set(), Counter()
+        if not allowed:
+            return counts, actors
+        for reaction in message.reactions:
+            label = (
+                reaction.emoji
+                if isinstance(reaction.emoji, str)
+                else emojis.get(str(reaction.emoji.id), f":{reaction.emoji.name}:")
+            )
+            seen = set()
+            for kind in (discord.ReactionType.normal, discord.ReactionType.burst):
+                if kind == discord.ReactionType.burst and not reaction.burst_count:
+                    continue
+                async for user in reaction.users(limit=None, type=kind):
+                    actor = str(user.id)
+                    if not user.bot and actor in allowed:
+                        seen.add(actor)
+            if seen:
+                if not isinstance(reaction.emoji, str):
+                    refs.add(str(reaction.emoji.id))
+                counts[label] += len(seen)
+                actors.update(seen)
+        return counts, actors
+
+    async def _refresh(self, source, channel, author=None, *, history=False):
+        """Re-fetch from Discord for every update. Never trust stale event/search content."""
+        row = self._record(source)
+        if row:
+            if row[0] != channel or row[4] != self.channels[channel][1]:
+                raise MirrorError("destination changed")
+            author, history = row[1], bool(row[6])
+        if not author:
+            return
+        owner = (
+            "bot" if author in self.static else self._linked(author, history=history)
+        )
+        if not owner or (row and owner != row[2]):
+            return await self._delete(source, row)
+        if not row and not history and owner != "bot" and self.has_consent:
+            floor = self._grant_floor(owner)
+            if floor is None or (
+                int(source) <= floor and not self._linked(author, history=True)
+            ):
+                return
+        origin = self.bot.get_channel(int(channel))
+        if not origin or str(origin.guild.id) != self.guild:
+            raise MirrorError("source channel unavailable")
+        try:
+            message = await origin.fetch_message(int(source))
+        except discord.NotFound as error:
+            if error.code == 10008:  # Unknown Message, not a missing channel
+                return await self._delete(source, row)
+            raise
+        if (
+            message.webhook_id
+            or message.is_system()
+            or not message.guild
+            or not self._scope(message.guild.id, message.channel.id)
+            or str(message.channel.id) != channel
+            or str(message.id) != source
+            or str(message.author.id) != author
+            or message.author.bot != (owner == "bot")
+        ):
+            return
+        ref = getattr(message.reference, "message_id", None)
+        parent = self._record(str(ref)) if ref else None
+        if parent and (parent[0] != channel or parent[4] != self.channels[channel][1]):
+            parent = None
+        emojis = self._emoji_map()
+        refs = (
+            {match[2] for match in CUSTOM_EMOJI.finditer(message.content or "")}
+            if owner != "bot"
+            else set()
+        )
+        counts, actors = await self._counts(message, emojis, refs)
+        data = render(
+            message,
+            self.guild,
+            channel,
+            owner,
+            counts,
+            parent[3] if parent else None,
+            emojis,
+        )
+        editable = {key: data[key] for key in ("content", "embeds", "allowed_mentions")}
+        digest = hashlib.sha256(
+            json.dumps(editable, sort_keys=True).encode()
+        ).hexdigest()
+        if not row or digest != row[5]:
+            await self._verify(channel)
+        if self.db.execute(
+            "SELECT 1 FROM mirror_work WHERE source=? AND op='delete'", (source,)
+        ).fetchone():
+            return
+        if owner != "bot" and self._linked(author, history=history) != owner:
+            return await self._delete(source, row)
+        if any(
+            not self.db.execute(
+                "SELECT 1 FROM links WHERE discord=? AND active=1 AND reactions=1",
+                (actor,),
+            ).fetchone()
+            for actor in actors
+        ):
+            raise MirrorError("reaction consent changed")
+        if row:
+            target = row[3]
+            if digest != row[5]:
+                result = await self._api(channel, "PATCH", target, editable)
+                if result is None:
+                    # Respect Fluxer moderation. Keep the mapping to suppress backfill.
+                    digest = row[5]
+        else:
+            try:
+                result = await self._api(channel, "POST", payload=data)
+            except MirrorError as error:
+                if "message_reference" not in data or str(error) not in (
+                    "Fluxer HTTP 400",
+                    "Fluxer HTTP 404",
+                ):
+                    raise
+                data.pop("message_reference")
+                result = await self._api(channel, "POST", payload=data)
+            target = snowflake(result["id"])
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO mirror_messages VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    source,
+                    channel,
+                    author,
+                    owner,
+                    target,
+                    self.channels[channel][1],
+                    digest,
+                    int(history),
+                    time.time_ns(),
+                ),
+            )
+            self.db.execute("DELETE FROM mirror_reactors WHERE source=?", (source,))
+            self.db.executemany(
+                "INSERT INTO mirror_reactors VALUES (?,?)",
+                [(source, actor) for actor in actors],
+            )
+            self.db.execute("DELETE FROM mirror_emoji_refs WHERE source=?", (source,))
+            self.db.executemany(
+                "INSERT INTO mirror_emoji_refs VALUES (?,?,?)",
+                [(source, uid, emojis.get(uid, "")) for uid in refs],
+            )
+
+    async def _history(self, author, owner, channel, cursor):
+        """One author, one exact channel, one page. A cursor advances only on durable enqueue."""
+        live_only = owner != "bot" and self._linked(author, history=True) != owner
+        if live_only:
+            floor = self._grant_floor(owner)
+            if (
+                self._linked(author) != owner
+                or floor is None
+                or not cursor
+                or int(cursor) < floor
+            ):
+                return 300
+        params = {
+            "author_id": author,
+            "channel_id": channel,
+            "sort_by": "timestamp",
+            "sort_order": "asc",
+            "limit": 25,
+        }
+        if cursor:
+            params["min_id"] = cursor
+        response = await self.bot.http.request(
+            Route(
+                "GET", "/guilds/{guild_id}/messages/search", guild_id=int(self.guild)
+            ),
+            params=params,
+        )
+        if response.get("code") == 110000 or response.get(
+            "doing_deep_historical_index"
+        ):
+            return max(10, float(response.get("retry_after", 0)))
+        if owner != "bot" and self._linked(author, history=not live_only) != owner:
+            return 60
+        if not self.db.execute(
+            "SELECT 1 FROM mirror_cursor WHERE author=? AND owner=? AND channel=? AND last IS ?",
+            (author, owner, channel, cursor),
+        ).fetchone():
+            return 60
+        hits = []
+        for group in response["messages"]:
+            for item in group:
+                if (
+                    str(item.get("channel_id")) != channel
+                    or str(item.get("guild_id", self.guild)) != self.guild
+                    or item.get("webhook_id")
+                    or str(item["author"]["id"]) != author
+                    or bool(item["author"].get("bot")) != (owner == "bot")
+                ):
+                    continue
+                source = snowflake(item["id"])
+                if int(source) > int(cursor or 0):
+                    hits.append(source)
+        if not hits:
+            if live_only:
+                # A live-only account gets one gap recovery, not a permanent search task.
+                with self.db:
+                    self.db.execute(
+                        "DELETE FROM mirror_cursor WHERE author=? AND owner=? AND channel=?",
+                        (author, owner, channel),
+                    )
+            return 300
+        with self.db:
+            for source in sorted(set(hits), key=int):
+                if not self._record(source):
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO mirror_work(source,channel,op,author) VALUES (?,?,?,?)",
+                        (source, channel, "send" if live_only else "history", author),
+                    )
+            self.db.execute(
+                "UPDATE mirror_cursor SET last=? WHERE author=? AND owner=? AND channel=?",
+                (max(hits, key=int), author, owner, channel),
+            )
+        return 0
+
+    def _reconcile(self):
+        """Drop revoked work and prioritize cleanup before sending more messages."""
+        authors = {
+            (str(d), str(f))
+            for d, f in self.db.execute(
+                "SELECT discord, fluxer FROM links WHERE active=1 AND history=1"
+            )
+        }
+        authors.update((uid, "bot") for uid in self.static)
+        eligible = {(d, f, c) for d, f in authors for c in self.channels}
+        with self.db:
+            if self.has_consent:
+                previous = self.db.execute(
+                    "SELECT last FROM mirror_heartbeat WHERE id=1"
+                ).fetchone()
+                if self.online:
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO mirror_heartbeat VALUES(1,?)",
+                        (int(time.time()),),
+                    )
+                if self.recover and previous and self.online:
+                    start = discord.utils.time_snowflake(
+                        datetime.fromtimestamp(previous[0] - 30, UTC)
+                    )
+                    for author, owner in self.db.execute(
+                        "SELECT discord,fluxer FROM links WHERE active=1 AND history=0"
+                    ):
+                        floor = self._grant_floor(owner)
+                        if floor is not None:
+                            self.db.executemany(
+                                "INSERT OR IGNORE INTO mirror_cursor VALUES(?,?,?,?,0)",
+                                [
+                                    (author, owner, c, str(max(start, floor)))
+                                    for c in self.channels
+                                ],
+                            )
+                if self.online:
+                    self.recover = False
+            # A history page may precede the emoji upload. Re-render just the affected posts.
+            if self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='emoji_links'"
+            ).fetchone():
+                self.db.execute("""
+                    INSERT OR IGNORE INTO mirror_work(source,channel,op)
+                    SELECT DISTINCT m.source,m.channel,'audit' FROM mirror_messages m
+                    JOIN mirror_emoji_refs r ON m.source=r.source
+                    LEFT JOIN emoji_links e ON r.emoji=e.discord
+                    WHERE r.rendered!=COALESCE(
+                        CASE WHEN e.animated=1 THEN '<a:' ELSE '<:' END || e.name || ':' || e.fluxer || '>', '')
+                    LIMIT 25
+                """)
+            cursors = {
+                tuple(row)
+                for row in self.db.execute(
+                    "SELECT author,owner,channel FROM mirror_cursor"
+                )
+            }
+            # Keep an unfinished post-consent gap scan until it returns an empty page.
+            for d, f, c in cursors - eligible:
+                if self.has_consent and c in self.channels and self._linked(d) == f:
+                    eligible.add((d, f, c))
+            self.db.executemany(
+                "DELETE FROM mirror_cursor WHERE author=? AND owner=? AND channel=?",
+                cursors - eligible,
+            )
+            self.db.executemany(
+                "INSERT INTO mirror_cursor VALUES (?,?,?,NULL,0)", eligible - cursors
+            )
+            self.db.execute("""
+                INSERT OR IGNORE INTO mirror_work(source, channel, op)
+                SELECT DISTINCT m.source, m.channel, 'refresh' FROM mirror_messages m
+                JOIN mirror_reactors r ON m.source=r.source
+                LEFT JOIN links l ON r.actor=l.discord AND l.active=1 AND l.reactions=1
+                WHERE l.discord IS NULL
+            """)
+            self.db.execute("""
+                INSERT INTO mirror_work(source, channel, op)
+                SELECT m.source, m.channel, 'delete' FROM mirror_messages m
+                LEFT JOIN links l ON m.author=l.discord AND m.owner=l.fluxer AND l.active=1
+                WHERE m.owner!='bot' AND (l.discord IS NULL OR (m.historical=1 AND l.history!=1))
+                ON CONFLICT(source) DO UPDATE SET op='delete'
+            """)
+            for (author,) in self.db.execute(
+                "SELECT DISTINCT author FROM mirror_messages WHERE owner='bot'"
+            ):
+                if author not in self.static:
+                    self.db.execute(
+                        """
+                        INSERT INTO mirror_work(source,channel,op)
+                        SELECT source,channel,'delete' FROM mirror_messages WHERE author=?
+                        ON CONFLICT(source) DO UPDATE SET op='delete'
+                    """,
+                        (author,),
+                    )
+            self.db.execute(
+                """
+                INSERT OR IGNORE INTO mirror_work(source,channel,op)
+                SELECT source,channel,'audit' FROM mirror_messages WHERE checked<?
+                ORDER BY checked LIMIT 2
+            """,
+                (time.time_ns() - 24 * 3600 * 10**9,),
+            )
+
+    @staticmethod
+    def _error(label, error):
+        # aiohttp exceptions contain webhook tokens. No payloads, URLs or raw exceptions in logs.
+        reason = str(error) if isinstance(error, MirrorError) else type(error).__name__
+        log.warning("Discord mirror %s deferred (%s)", label, reason)
+
+    async def sync(self):
+        if self.lock.locked() or time.monotonic() < self.retry_at:
+            return
+        async with self.lock:
+            self._reconcile()
+            pending = self.db.execute("SELECT count(*) FROM mirror_work").fetchone()[0]
+            if (
+                pending < 50
+                and not self.db.execute(
+                    "SELECT 1 FROM mirror_work WHERE op='delete' AND due<=?",
+                    (time.time(),),
+                ).fetchone()
+            ):
+                searches = self.db.execute(
+                    """
+                    SELECT author,owner,channel,last FROM mirror_cursor WHERE due<=?
+                    ORDER BY due,rowid LIMIT 3
+                """,
+                    (time.time(),),
+                ).fetchall()
+                for author, owner, channel, cursor in searches:
+                    try:
+                        delay = await self._history(author, owner, channel, cursor)
+                    except (
+                        discord.DiscordException,
+                        MirrorError,
+                        aiohttp.ClientError,
+                        TimeoutError,
+                        KeyError,
+                        ValueError,
+                        TypeError,
+                    ) as error:
+                        self._error("search", error)
+                        delay = 120
+                    with self.db:
+                        self.db.execute(
+                            "UPDATE mirror_cursor SET due=? WHERE author=? AND owner=? AND channel=?",
+                            (time.time() + delay, author, owner, channel),
+                        )
+            work = self.db.execute(
+                """
+                SELECT source,channel,author,op,revision FROM mirror_work WHERE due<=?
+                ORDER BY CASE op WHEN 'delete' THEN 0 WHEN 'refresh' THEN 1
+                    WHEN 'audit' THEN 3 ELSE 2 END, length(source),source LIMIT 25
+            """,
+                (time.time(),),
+            ).fetchall()
+            for source, channel, author, op, revision in work:
+                if time.monotonic() < self.retry_at:
+                    break
+                if not self.db.execute(
+                    "SELECT 1 FROM mirror_work WHERE source=? AND revision=?",
+                    (source, revision),
+                ).fetchone():
+                    continue
+                try:
+                    if op == "delete":
+                        await self._delete(source, self._record(source))
+                    elif channel in self.channels:
+                        await self._refresh(
+                            source, channel, author, history=op == "history"
+                        )
+                except (
+                    discord.DiscordException,
+                    MirrorError,
+                    aiohttp.ClientError,
+                    TimeoutError,
+                    KeyError,
+                    ValueError,
+                    TypeError,
+                ) as error:
+                    self._error(op, error)
+                    with self.db:
+                        self.db.execute(
+                            "UPDATE mirror_work SET due=? WHERE source=? AND revision=?",
+                            (time.time() + 30, source, revision),
+                        )
+                else:
+                    with self.db:
+                        self.db.execute(
+                            "DELETE FROM mirror_work WHERE source=? AND revision=?",
+                            (source, revision),
+                        )

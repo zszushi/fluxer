@@ -1,0 +1,298 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Private Discord identity broker. The only public entry point is the Fluxer API."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import secrets
+import time
+from base64 import b64encode
+from urllib.parse import urlencode
+
+from aiohttp import ClientTimeout, web
+
+DISCORD = "https://discord.com/api/v10"
+ID = re.compile(r"[1-9][0-9]{15,19}")
+TTL = 600
+
+
+def init_db(db):
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS links(discord TEXT PRIMARY KEY, fluxer TEXT UNIQUE NOT NULL,
+      active INTEGER NOT NULL, history INTEGER NOT NULL, reactions INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS consent(fluxer TEXT PRIMARY KEY, name TEXT NOT NULL, granted INTEGER NOT NULL,
+      scope TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS emoji_links(discord TEXT PRIMARY KEY,fluxer TEXT NOT NULL,
+      name TEXT NOT NULL,animated INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS panel(channel TEXT PRIMARY KEY, message TEXT, cursor TEXT);
+    """)
+
+
+class Link:
+    def __init__(self, db, http, config, now=time.time):
+        self.db, self.http, self.c, self.now = db, http, config, now
+        self.states = {}
+        self.pending = {}
+        self.callback_url = self.c["fluxer_url"] + "/api/v1/discord-link/callback"
+        init_db(db)
+
+    def scope(self):
+        # A new destination or channel pair needs fresh consent. Never include webhook credentials.
+        pairs = sorted(
+            (src, url.split("/webhooks/")[-1].split("/")[0])
+            for src, url in self.c["channels"].items()
+        )
+        return hashlib.sha256(
+            repr((self.c["discord_guild"], self.c["fluxer_guild"], pairs)).encode()
+        ).hexdigest()
+
+    def expire(self):
+        for store in (self.states, self.pending):
+            for key, value in list(store.items()):
+                if value[0] <= self.now():
+                    store.pop(key)
+
+    def current(self, uid):
+        return self.db.execute(
+            """SELECT l.discord,c.name,l.history,l.reactions FROM links l
+           JOIN consent c ON c.fluxer=l.fluxer WHERE l.fluxer=? AND active=1 AND scope=?""",
+            (uid, self.scope()),
+        ).fetchone()
+
+    def status(self, uid, binding):
+        self.expire()
+        row = self.current(uid)
+        pending = self.pending.get((uid, binding))
+        result = {
+            "enabled": True,
+            "active": bool(row),
+            "pending": bool(pending),
+            "channels": [
+                self.c.get("channel_names", {}).get(k, k) for k in self.c["channels"]
+            ],
+        }
+        if row:
+            result.update(
+                discord=row[0],
+                name=row[1],
+                history=bool(row[2]),
+                reactions=bool(row[3]),
+            )
+        if pending:
+            result.update(discord=pending[1], name=pending[2])
+        return result
+
+    def cancel(self, uid):
+        for key, (_, user, _) in list(self.states.items()):
+            if user == uid:
+                self.states.pop(key)
+        for key in list(self.pending):
+            if key[0] == uid:
+                self.pending.pop(key)
+
+    def authorize(self, uid, binding):
+        self.expire()
+        self.cancel(uid)
+        state = secrets.token_urlsafe(32)
+        self.states[state] = (self.now() + TTL, uid, binding)
+        return {
+            "authorize_url": "https://discord.com/oauth2/authorize?"
+            + urlencode(
+                {
+                    "client_id": self.c["client_id"],
+                    "redirect_uri": self.callback_url,
+                    "response_type": "code",
+                    "state": state,
+                    "scope": "identify",
+                    "prompt": "consent",
+                }
+            )
+        }
+
+    async def json(self, method, url, **kwargs):
+        async with self.http.request(
+            method, url, allow_redirects=False, timeout=ClientTimeout(total=7), **kwargs
+        ) as r:
+            if r.status not in (200, 201):
+                raise ValueError("request rejected")
+            return await r.json()
+
+    async def identify(self, code):
+        res = await self.json(
+            "POST",
+            DISCORD + "/oauth2/token",
+            data={
+                "client_id": self.c["client_id"],
+                "client_secret": self.c["client_secret"],
+                "redirect_uri": self.callback_url,
+                "grant_type": "authorization_code",
+                "code": code,
+            },
+        )
+        return await self.json(
+            "GET",
+            DISCORD + "/users/@me",
+            headers={"Authorization": "Bearer " + res["access_token"]},
+        )
+
+    async def callback(self, state, code):
+        self.expire()
+        expires, uid, binding = self.states.pop(state)
+        identity = await self.identify(code)
+        did = identity["id"]
+        if not ID.fullmatch(did) or identity.get("bot") or expires <= self.now():
+            raise ValueError()
+        if self.current(uid) and self.current(uid)[0] != did:
+            raise ValueError()
+        self.pending[uid, binding] = (expires, did, identity["username"])
+        return {"ok": True}
+
+    async def member(self, uid, did):
+        for url, token, expected in [
+            (
+                DISCORD + "/guilds/" + self.c["discord_guild"] + "/members/" + did,
+                self.c["discord_token"],
+                did,
+            ),
+            (
+                self.c["fluxer_url"]
+                + "/api/v1/guilds/"
+                + self.c["fluxer_guild"]
+                + "/members/"
+                + uid,
+                self.c["fluxer_token"],
+                uid,
+            ),
+        ]:
+            m = await self.json("GET", url, headers={"Authorization": "Bot " + token})
+            if m.get("pending") or m["user"]["id"] != expected or m["user"].get("bot"):
+                raise ValueError()
+
+    async def confirm(self, uid, binding, discord, history, reactions):
+        self.expire()
+        pending = self.pending.get((uid, binding))
+        current = self.current(uid)
+        if pending:
+            _, did, name = pending
+        elif current:
+            did, name = current[:2]
+        else:
+            raise ValueError()
+        if did != discord or type(history) != bool or type(reactions) != bool:
+            raise ValueError()
+        await self.member(uid, did)
+        self.expire()
+        if pending != self.pending.get((uid, binding)) or current != self.current(uid):
+            raise ValueError()
+        with self.db:
+            other = self.db.execute(
+                "SELECT discord,fluxer FROM links WHERE discord=? OR fluxer=?",
+                (did, uid),
+            ).fetchall()
+            if any(tuple(r) != (did, uid) for r in other):
+                raise ValueError()
+            self.db.execute(
+                """INSERT INTO links VALUES(?,?,1,?,?) ON CONFLICT(discord)
+               DO UPDATE SET active=1,history=excluded.history,reactions=excluded.reactions""",
+                (did, uid, int(history), int(reactions)),
+            )
+            self.db.execute(
+                "INSERT OR REPLACE INTO consent VALUES(?,?,?,?)",
+                (uid, name, int(self.now()), self.scope()),
+            )
+        self.cancel(uid)
+        return {"ok": True}
+
+    def remove(self, uid):
+        self.cancel(uid)
+        with self.db:
+            self.db.execute(
+                "UPDATE links SET active=0,history=0,reactions=0 WHERE fluxer=?", (uid,)
+            )
+            self.db.execute("DELETE FROM consent WHERE fluxer=?", (uid,))
+        return {"ok": True}
+
+    async def asset(self, did, kind, digest):
+        if not re.fullmatch(r"(?:a_)?[0-9a-f]{32}", digest):
+            raise ValueError()
+        url = f"https://cdn.discordapp.com/{kind}/{did}/{digest}.png?size=512"
+        async with self.http.get(
+            url, allow_redirects=False, timeout=ClientTimeout(total=6)
+        ) as r:
+            if r.status != 200 or r.content_type != "image/png":
+                raise ValueError()
+            data = bytearray()
+            async for block in r.content.iter_chunked(65536):
+                data.extend(block)
+                if len(data) > 2_000_000:
+                    raise ValueError()
+            if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError()
+            return "data:image/png;base64," + b64encode(data).decode()
+
+    async def profile(self, uid):
+        current = self.current(uid)
+        if not current:
+            raise ValueError()
+        did = current[0]
+        p = await self.json(
+            "GET",
+            DISCORD + "/users/" + did,
+            headers={"Authorization": "Bot " + self.c["discord_token"]},
+        )
+        if p["id"] != did:
+            raise ValueError()
+        out = {"global_name": p.get("global_name") or p["username"]}
+        if type(p.get("accent_color")) == int and 0 <= p["accent_color"] <= 0xFFFFFF:
+            out["accent_color"] = p["accent_color"]
+        for key in ("avatar", "banner"):
+            if p.get(key):
+                out[key] = await self.asset(did, key + "s", p[key])
+        if self.current(uid) != current:
+            raise ValueError()
+        return out
+
+    async def dispatch(self, req):
+        if not secrets.compare_digest(
+            req.headers.get("Authorization", "").encode(),
+            ("Bearer " + self.c["key"]).encode(),
+        ):
+            raise web.HTTPForbidden()
+        try:
+            self.expire()
+            data = await req.json()
+            action = req.match_info["action"]
+            if action == "callback":
+                result = await self.callback(data["state"], data["code"])
+            else:
+                uid, binding = data["fluxer"], data["binding"]
+                if not ID.fullmatch(uid) or not re.fullmatch("[0-9a-f]{64}", binding):
+                    raise ValueError()
+                if action == "status":
+                    result = self.status(uid, binding)
+                elif action == "authorize":
+                    result = self.authorize(uid, binding)
+                elif action == "confirm":
+                    result = await self.confirm(
+                        uid,
+                        binding,
+                        data["discord"],
+                        data["history"],
+                        data["reactions"],
+                    )
+                elif action == "profile":
+                    result = await self.profile(uid)
+                elif action == "remove":
+                    result = self.remove(uid)
+                else:
+                    raise ValueError()
+            return web.json_response(result, headers={"Cache-Control": "no-store"})
+        except Exception:  # noqa: BLE001 - redact all provider errors at the boundary
+            # OAuth callbacks, provider responses and webhook URLs must not appear in logs.
+            return web.json_response({"error": "not_available"})
+
+    def app(self):
+        app = web.Application(client_max_size=4096)
+        app.router.add_post("/{action}", self.dispatch)
+        return app

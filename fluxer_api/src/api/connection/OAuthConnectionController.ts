@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {Config} from '@app/api/Config';
+import {DiscordLinkController} from '@app/api/connection/DiscordLinkController';
 import {
 	OAuthConnectionCallbackError,
 	type OAuthConnectionCallbackReason,
@@ -25,6 +26,7 @@ function callbackRedirect(reason: OAuthConnectionCallbackReason | null): string 
 }
 
 export function OAuthConnectionController(app: HonoApp) {
+	DiscordLinkController(app);
 	app.post(
 		'/users/@me/connections/oauth/:provider_id/authorize',
 		RateLimitMiddleware(ConnectionRateLimitConfigs.OAUTH_AUTHORIZE),
