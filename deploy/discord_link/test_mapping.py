@@ -23,8 +23,8 @@ class ChannelProposalTests(unittest.TestCase):
         self.assertEqual(before, (src, dst))
         self.assertEqual(report, propose_channels(src, dst))
         self.assertEqual(report["suggestions"], [
-            dict(discord="2", fluxer="8", type=0, path="会議 / general", warnings=[]),
-            dict(discord="3", fluxer="9", type=0, path="general", warnings=[]),
+            {"discord": "2", "fluxer": "8", "type": 0, "path": "会議 / general", "warnings": []},
+            {"discord": "3", "fluxer": "9", "type": 0, "path": "general", "warnings": []},
         ])
         self.assertFalse(report["unmatched_fluxer"])
 

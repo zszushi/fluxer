@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
+
 from roles import RoleError, Roles
 
 
@@ -176,6 +177,25 @@ async def test_rejoined_member_keeps_new_manual_role(setup):
     setup.db.execute("UPDATE links SET active=0")
     assert (await roles.sync())["removed"] == 0
     assert setup.web.current == {"21", "24"}
+
+
+@pytest.mark.asyncio
+async def test_hierarchy_denial_does_not_block_other_roles(setup):
+    setup.config["privileged_roles"] = ["22"]
+    service = setup.service()
+    api = service._api
+
+    async def restricted(method, path):
+        if path.endswith("/roles/21"):
+            from roles import RoleDenied
+
+            raise RoleDenied()
+        return await api(method, path)
+
+    service._api = restricted
+    stats = await service.sync()
+    assert stats["failed"] == stats["added"] == 1
+    assert setup.web.changes == [("PUT", "22")]
 
 
 @pytest.mark.asyncio

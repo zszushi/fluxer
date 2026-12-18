@@ -45,11 +45,11 @@ class Panel:
         self.channel = c["panel_channel"]
         self.route = "/channels/" + self.channel
         self.message = {
-            "content": "**Discord アカウント連携**\n[Discordと連携する]("
+            "content": "**Discordで参加確認**\n[Discordと連携する]("
             + c["fluxer_url"]
             + "/discord-link)\n"
-            "ブラウザでこのFluxerにログインし、Discordで本人確認してください。連携前に対象を確認できます。\n"
-            "連携後は対応ロールと新しい発言が同期されます。過去ログ・リアクション・プロフィールは選択できます。解除と削除も同じ画面です。",
+            "このFluxerにログインし、元のDiscordサーバーに参加しているアカウントで認証してください。本人確認後にロールを引き継げます。\n"
+            "投稿・過去ログ・リアクションの転送は任意です。転送をオフにしてもロールは維持されます。プロフィールの取り込みや連携解除も同じ画面から行えます。",
             "allowed_mentions": {"parse": []},
         }
 
@@ -146,7 +146,9 @@ async def start(args):
     intents.guilds = intents.guild_messages = intents.guild_reactions = (
         intents.message_content
     ) = True
-    intents.emojis_and_stickers = bool(config.get("sync_emojis"))
+    intents.emojis_and_stickers = bool(
+        config.get("sync_emojis") or args.import_stickers
+    )
     bot = commands.Bot(
         command_prefix=[],
         intents=intents,
@@ -167,6 +169,31 @@ async def start(args):
         mirror = Mirror(bot, db, http, config)
         if args.init:
             await panel.sync(force=True)
+            return
+        if args.import_stickers:
+            from sticker_sync import StickerSync
+
+            if not config.get("sticker_ids"):
+                raise ValueError("Specify the approved sticker IDs first")
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(bot.start(config["discord_token"]))
+                await asyncio.wait_for(bot.wait_until_ready(), timeout=30)
+                try:
+                    if str(bot.user.id) != config["client_id"]:
+                        raise ValueError("Discord application mismatch")
+                    stickers = StickerSync(
+                        bot, db, http, dict(config, sync_stickers=True)
+                    )
+                    print("Uploaded:", await stickers.sync())
+                    mapped = {
+                        r[0] for r in db.execute("SELECT discord FROM sticker_links")
+                    }
+                    missing = set(config["sticker_ids"]) - mapped
+                    print("Unmapped:", len(missing))
+                    if missing:
+                        raise ValueError("Some stickers were not imported")
+                finally:
+                    await bot.close()
             return
         if args.preview:
             source = config["discord_guild"]
@@ -265,6 +292,7 @@ if __name__ == "__main__":
     parser.add_argument("--db", default="/state/link.sqlite")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--init", action="store_true")
+    group.add_argument("--import-stickers", action="store_true")
     group.add_argument("--preview", action="store_true")
     logging.basicConfig(level=logging.WARNING)
     logging.getLogger("discord").setLevel(logging.CRITICAL)

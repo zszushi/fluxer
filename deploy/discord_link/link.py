@@ -20,13 +20,18 @@ TTL = 600
 def init_db(db):
     db.executescript("""
     CREATE TABLE IF NOT EXISTS links(discord TEXT PRIMARY KEY, fluxer TEXT UNIQUE NOT NULL,
-      active INTEGER NOT NULL, history INTEGER NOT NULL, reactions INTEGER NOT NULL);
+      active INTEGER NOT NULL, history INTEGER NOT NULL, reactions INTEGER NOT NULL, relay INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS consent(fluxer TEXT PRIMARY KEY, name TEXT NOT NULL, granted INTEGER NOT NULL,
       scope TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS emoji_links(discord TEXT PRIMARY KEY,fluxer TEXT NOT NULL,
       name TEXT NOT NULL,animated INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS panel(channel TEXT PRIMARY KEY, message TEXT, cursor TEXT);
     """)
+    if "relay" not in {r[1] for r in db.execute("PRAGMA table_info(links)")}:
+        with db:
+            db.execute("ALTER TABLE links ADD COLUMN relay INTEGER NOT NULL DEFAULT 0")
+            db.execute("UPDATE links SET history=0,reactions=0")
+            db.execute("DROP TRIGGER IF EXISTS mirror_revoke")
 
 
 class Link:
@@ -55,7 +60,7 @@ class Link:
 
     def current(self, uid):
         return self.db.execute(
-            """SELECT l.discord,c.name,l.history,l.reactions FROM links l
+            """SELECT l.discord,c.name,l.history,l.reactions,l.relay,c.granted FROM links l
            JOIN consent c ON c.fluxer=l.fluxer WHERE l.fluxer=? AND active=1 AND scope=?""",
             (uid, self.scope()),
         ).fetchone()
@@ -68,9 +73,13 @@ class Link:
             "enabled": True,
             "active": bool(row),
             "pending": bool(pending),
+            # Status is available to accounts without access to private channels.
             "channels": [
-                self.c.get("channel_names", {}).get(k, k) for k in self.c["channels"]
-            ],
+                self.c.get("scope_label")
+                or f"対象のテキストチャンネル {len(self.c['channels'])} 件"
+            ]
+            if self.c["channels"]
+            else [],
         }
         if row:
             result.update(
@@ -78,6 +87,7 @@ class Link:
                 name=row[1],
                 history=bool(row[2]),
                 reactions=bool(row[3]),
+                messages=bool(row[4]),
             )
         if pending:
             result.update(discord=pending[1], name=pending[2])
@@ -93,6 +103,8 @@ class Link:
 
     def authorize(self, uid, binding):
         self.expire()
+        if self.current(uid):
+            raise ValueError()
         self.cancel(uid)
         state = secrets.token_urlsafe(32)
         self.states[state] = (self.now() + TTL, uid, binding)
@@ -143,7 +155,7 @@ class Link:
         did = identity["id"]
         if not ID.fullmatch(did) or identity.get("bot") or expires <= self.now():
             raise ValueError()
-        if self.current(uid) and self.current(uid)[0] != did:
+        if self.current(uid):
             raise ValueError()
         self.pending[uid, binding] = (expires, did, identity["username"])
         return {"ok": True}
@@ -169,7 +181,7 @@ class Link:
             if m.get("pending") or m["user"]["id"] != expected or m["user"].get("bot"):
                 raise ValueError()
 
-    async def confirm(self, uid, binding, discord, history, reactions):
+    async def confirm(self, uid, binding, discord, history, reactions, messages):
         self.expire()
         pending = self.pending.get((uid, binding))
         current = self.current(uid)
@@ -179,9 +191,15 @@ class Link:
             did, name = current[:2]
         else:
             raise ValueError()
-        if did != discord or type(history) != bool or type(reactions) != bool:
+        if did != discord or not all(
+            type(x) is bool for x in (messages, history, reactions)
+        ):
             raise ValueError()
-        await self.member(uid, did)
+        if not messages:
+            history = reactions = False
+        # An established user may always stop forwarding even when Discord is unavailable.
+        if messages or not current or pending:
+            await self.member(uid, did)
         self.expire()
         if pending != self.pending.get((uid, binding)) or current != self.current(uid):
             raise ValueError()
@@ -193,13 +211,20 @@ class Link:
             if any(tuple(r) != (did, uid) for r in other):
                 raise ValueError()
             self.db.execute(
-                """INSERT INTO links VALUES(?,?,1,?,?) ON CONFLICT(discord)
-               DO UPDATE SET active=1,history=excluded.history,reactions=excluded.reactions""",
-                (did, uid, int(history), int(reactions)),
+                """INSERT INTO links(discord,fluxer,active,history,reactions,relay) VALUES(?,?,1,?,?,?) ON CONFLICT(discord)
+               DO UPDATE SET active=1,history=excluded.history,reactions=excluded.reactions,relay=excluded.relay""",
+                (did, uid, int(history), int(reactions), int(messages)),
             )
             self.db.execute(
                 "INSERT OR REPLACE INTO consent VALUES(?,?,?,?)",
-                (uid, name, int(self.now()), self.scope()),
+                (
+                    uid,
+                    name,
+                    current[5]
+                    if current and current[4] and messages
+                    else int(self.now()),
+                    self.scope(),
+                ),
             )
         self.cancel(uid)
         return {"ok": True}
@@ -208,7 +233,8 @@ class Link:
         self.cancel(uid)
         with self.db:
             self.db.execute(
-                "UPDATE links SET active=0,history=0,reactions=0 WHERE fluxer=?", (uid,)
+                "UPDATE links SET active=0,history=0,reactions=0,relay=0 WHERE fluxer=?",
+                (uid,),
             )
             self.db.execute("DELETE FROM consent WHERE fluxer=?", (uid,))
         return {"ok": True}
@@ -280,6 +306,7 @@ class Link:
                         data["discord"],
                         data["history"],
                         data["reactions"],
+                        data["messages"],
                     )
                 elif action == "profile":
                     result = await self.profile(uid)

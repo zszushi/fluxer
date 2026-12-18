@@ -6,8 +6,8 @@ A template often already contains the destination channels. Only compare exact
 roles are local to each server; matching overwrites cannot prove equal access.
 """
 
-from collections import Counter, defaultdict
 import re
+from collections import Counter, defaultdict
 
 _TEXT = 0
 _CATEGORY = 4
@@ -32,7 +32,7 @@ def _index(channels, side, skipped):
     for c in channels:
         key = c["id"]
 
-        def skip(reason):
+        def skip(reason, key=key):
             skipped.append({side: key, "reason": reason})
 
         if len(rows[key]) != 1:
@@ -143,5 +143,5 @@ def propose_channels(discord_channels: list[dict], fluxer_channels: list[dict]) 
         {"fluxer": item[0]["id"], **summary(path)}
         for path, items in target.items() for item in items if item[0]["id"] not in matched
     ]
-    return dict(suggestions=suggestions, missing=missing, ambiguous=ambiguous,
-                skipped=skipped, unmatched_fluxer=unused)
+    return {"suggestions": suggestions, "missing": missing, "ambiguous": ambiguous,
+                "skipped": skipped, "unmatched_fluxer": unused}

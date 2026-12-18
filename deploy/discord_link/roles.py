@@ -91,6 +91,10 @@ class RoleError(RuntimeError):
     """Safe to report; no tokens, response bodies or user IDs."""
 
 
+class RoleDenied(RoleError):
+    """A single role cannot be modified under the current role hierarchy."""
+
+
 class Roles:
     def __init__(
         self,
@@ -152,6 +156,8 @@ class Roles:
                     and (await response.json()).get("code") == "UNKNOWN_MEMBER"
                 ):
                     return None
+                if response.status == 403 and method in ("PUT", "DELETE"):
+                    raise RoleDenied()
                 if response.status != 429 or attempt:
                     raise RoleError(
                         f"Fluxer role request failed (HTTP {response.status})"
@@ -253,13 +259,23 @@ class Roles:
             if role not in current or member["joined_at"] != owned[role]:
                 self._record(uid, role)
             elif role not in desired:
-                await self._api("DELETE", f"{path}/roles/{_id(role)}")
+                try:
+                    await self._api("DELETE", f"{path}/roles/{_id(role)}")
+                except RoleDenied:
+                    counts["failed"] += 1
+                    log.warning("Role removal denied, keeping receipt for retry")
+                    continue
                 self._record(uid, role)
                 counts["removed"] += 1
         for role in sorted(desired - current):
             if self._linked(uid) != source:
                 return
-            await self._api("PUT", f"{path}/roles/{role}")
+            try:
+                await self._api("PUT", f"{path}/roles/{role}")
+            except RoleDenied:
+                counts["failed"] += 1
+                log.warning("Role grant denied, check role hierarchy")
+                continue
             self._record(uid, role, member["joined_at"])
             counts["added"] += 1
             if self._linked(uid) != source:  # Link revoked while the request ran.

@@ -20,6 +20,7 @@ interface Status {
 	name?: string;
 	active?: boolean;
 	pending?: boolean;
+	messages?: boolean;
 	history?: boolean;
 	reactions?: boolean;
 	channels?: Array<string>;
@@ -37,7 +38,7 @@ type Operation = 'refresh' | 'authorize' | 'confirm' | 'profile' | 'save' | 'rem
 const errors: Record<Operation, string> = {
 	refresh: '連携状況を取得できませんでした。もう一度更新してください。',
 	authorize: '認証を開始できませんでした。ポップアップを許可し、もう一度お試しください。',
-	confirm: '連携を開始できませんでした。連携状況を更新してアカウントを確認してください。',
+	confirm: '連携設定を保存できませんでした。連携状況を更新してアカウントを確認してください。',
 	profile: 'プロフィールを取得できませんでした。しばらくしてからもう一度お試しください。',
 	save: 'プロフィールを変更できませんでした。選択する項目を減らしてもう一度お試しください。',
 	remove: '解除できませんでした。連携状況を確認してもう一度お試しください。',
@@ -112,6 +113,7 @@ export function DiscordLinkPanel() {
 	const lock = useRef(false);
 	const [notice, setNotice] = useState('');
 	const [error, setError] = useState('');
+	const [messages, setMessages] = useState(false);
 	const [history, setHistory] = useState(false);
 	const [reactions, setReactions] = useState(false);
 	const [agreed, setAgreed] = useState(false);
@@ -136,8 +138,10 @@ export function DiscordLinkPanel() {
 	const load = useCallback(async () => {
 		const {body} = await http.get<Status>(API);
 		setStatus(body);
-		setHistory(false);
-		setReactions(false);
+		const enabled = !!body.active && !body.pending && body.messages === true;
+		setMessages(enabled);
+		setHistory(enabled && body.history === true);
+		setReactions(enabled && body.reactions === true);
 		setAgreed(false);
 		setRemoving(false);
 		setPreview(null);
@@ -174,12 +178,28 @@ export function DiscordLinkPanel() {
 				throw err;
 			}
 		});
+	const linked = status.active || status.pending;
+	const conflict = status.active && status.pending;
+	const stopping = status.active && status.messages && !messages;
+	const changed =
+		!status.active ||
+		messages !== !!status.messages ||
+		history !== !!status.history ||
+		reactions !== !!status.reactions;
+	const canConfirm =
+		linked && !conflict && status.discord && changed && agreed && (!messages || status.channels?.length);
 	const activate = () =>
 		void run('confirm', async () => {
-			if (!agreed || !status.discord || !status.pending) return;
-			await http.post(`${API}/confirm`, {body: {discord: status.discord, history, reactions}});
+			if (!canConfirm) return;
+			await http.post(`${API}/confirm`, {
+				body: {discord: status.discord, messages, history: messages && history, reactions: messages && reactions},
+			});
 			await load();
-			setNotice('連携を開始しました。');
+			setNotice(
+				stopping
+					? '投稿の転送を停止し、コピーの削除を依頼しました。本人確認とロール連携は続きます。'
+					: '連携設定を保存しました。',
+			);
 		});
 	const remove = () =>
 		void run('remove', async () => {
@@ -199,19 +219,26 @@ export function DiscordLinkPanel() {
 			setPreview(null);
 			setNotice('プロフィールを更新しました。');
 		});
-	const linked = status.active || status.pending;
 	return (
 		<SettingsSection id="discord-link" title="Discord連携" linkable={false}>
 			<div style={stack} aria-busy={busy}>
-				{linked ? (
+				{conflict && (
+					<p role="alert">
+						別の認証が確認待ちです。アカウントの取り違えを防ぐため、しばらくしてから連携状況を更新してください。
+					</p>
+				)}
+				{linked && !conflict && (
 					<p>
 						<strong>{status.name ?? 'Discord'}</strong>
 						<span>
 							　{status.discord}　{status.active ? '連携中' : '確認待ち'}
 						</span>
 					</p>
-				) : (
-					<p>Discordで本人確認をしてから、Fluxerに取り込む内容を選べます。Discordには投稿しません。</p>
+				)}
+				{!linked && (
+					<p>
+						元のDiscordサーバーに参加しているアカウントで本人確認をしてください。投稿の転送は任意です。Discordには投稿しません。
+					</p>
 				)}
 				{status.channels?.length ? <p style={sub}>対象チャンネル　{status.channels.join('、')}</p> : null}
 				{!linked && (
@@ -224,14 +251,40 @@ export function DiscordLinkPanel() {
 						{waiting && <p style={sub}>Discordの認証が終わったら、この画面に戻って連携状況を更新してください。</p>}
 					</>
 				)}
-				{status.pending && !status.active && !removing && (
+				{linked && !conflict && !removing && (
 					<>
 						<p>
-							連携すると、対象チャンネルでの今後の投稿・編集・削除と、対応するロールがFluxerに反映されます。投稿はFluxerの転送先を閲覧できるメンバーに表示されます。
+							元のDiscordサーバーへの参加を確認し、対応するロールをFluxerに反映します。本人確認とロール連携だけでも利用できます。
 						</p>
 						<label style={choice}>
 							<input
-								disabled={busy}
+								disabled={busy || (!status.channels?.length && !messages)}
+								type="checkbox"
+								checked={messages}
+								onChange={(e) => {
+									setMessages(e.target.checked);
+									if (!e.target.checked) {
+										setHistory(false);
+										setReactions(false);
+									}
+									setAgreed(false);
+								}}
+							/>
+							<span>対象チャンネルでの自分の今後の投稿・編集・削除をFluxerに反映する</span>
+						</label>
+						{messages && (
+							<p style={sub}>
+								上記のチャンネルから転送した内容は、Fluxerの転送先を閲覧できるメンバー全員に表示されます。
+							</p>
+						)}
+						{stopping && (
+							<p role="status">
+								保存すると今後の転送を停止し、取り込み済みの投稿とリアクションの削除を依頼します。本人確認とロール連携は続きます。
+							</p>
+						)}
+						<label style={choice}>
+							<input
+								disabled={busy || !messages}
 								type="checkbox"
 								checked={history}
 								onChange={(e) => {
@@ -243,7 +296,7 @@ export function DiscordLinkPanel() {
 						</label>
 						<label style={choice}>
 							<input
-								disabled={busy}
+								disabled={busy || !messages}
 								type="checkbox"
 								checked={reactions}
 								onChange={(e) => {
@@ -253,22 +306,25 @@ export function DiscordLinkPanel() {
 							/>
 							<span>自分のリアクションも反映する</span>
 						</label>
-						<label style={choice}>
-							<input disabled={busy} type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
-							<span>上記のアカウントと共有範囲を確認し、選択した内容での同期に同意します</span>
-						</label>
-						<div style={row}>
-							<Button disabled={busy || !agreed || !status.discord} onClick={activate}>
-								連携を開始
-							</Button>
-						</div>
+						{changed && (
+							<label style={choice}>
+								<input disabled={busy} type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
+								<span>上記のアカウントと共有範囲を確認し、選択した内容での連携に同意します</span>
+							</label>
+						)}
+						{changed && (
+							<div style={row}>
+								<Button disabled={busy || !canConfirm} onClick={activate}>
+									{status.active ? '連携設定を保存' : '本人確認を完了'}
+								</Button>
+							</div>
+						)}
 					</>
 				)}
-				{status.active && !removing && (
+				{status.active && !conflict && !removing && (
 					<>
 						<p style={sub}>
-							投稿とロールを同期中　過去の投稿{status.history ? 'あり' : 'なし'}　リアクション
-							{status.reactions ? 'あり' : 'なし'}
+							{status.messages ? '現在、投稿とロールを同期中です。' : '現在、本人確認とロール連携だけが有効です。'}
 						</p>
 						{preview ? (
 							<ProfilePreview profile={preview} busy={busy} cancel={() => setPreview(null)} save={save} />
@@ -284,7 +340,7 @@ export function DiscordLinkPanel() {
 				{removing ? (
 					<>
 						<p>
-							連携を解除し、取り込んだ投稿とリアクションの削除を依頼します。Discordの原本とコピーしたプロフィールは残ります。
+							本人確認とロール連携も解除し、取り込んだ投稿とリアクションの削除を依頼します。Discordの原本とコピーしたプロフィールは残ります。
 						</p>
 						<div style={row}>
 							<Button variant="danger" disabled={busy} onClick={remove}>
@@ -300,7 +356,7 @@ export function DiscordLinkPanel() {
 						<Button variant="secondary" small disabled={busy} onClick={refresh}>
 							連携状況を更新
 						</Button>
-						{linked && (
+						{linked && !conflict && (
 							<Button variant="ghost" small disabled={busy} onClick={() => setRemoving(true)}>
 								連携を解除
 							</Button>

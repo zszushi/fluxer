@@ -11,7 +11,12 @@ import {UnauthorizedError} from '@fluxer/errors/src/domains/core/UnauthorizedErr
 import type {Context} from 'hono';
 import {z} from 'zod';
 
-const choice = z.strictObject({discord: z.string().regex(/^\d{16,20}$/), history: z.boolean(), reactions: z.boolean()});
+const choice = z.strictObject({
+	discord: z.string().regex(/^\d{16,20}$/),
+	messages: z.boolean(),
+	history: z.boolean(),
+	reactions: z.boolean(),
+});
 const root = '/users/@me/discord-link';
 const options = () =>
 	Config.instance.selfHosted && process.env.DISCORD_LINK_KEY && process.env.DISCORD_LINK_KEY.length >= 48

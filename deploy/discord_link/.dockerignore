@@ -4,4 +4,5 @@
 !roles.py
 !mirror.py
 !emoji_sync.py
+!sticker_sync.py
 !main.py

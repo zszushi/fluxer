@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import aiohttp
 import discord
 import pytest
+
 from mirror import Mirror, render
 
 CONFIG = {
@@ -78,8 +79,8 @@ def fx():
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
     db.executescript("""
-        CREATE TABLE links(discord TEXT PRIMARY KEY, fluxer TEXT UNIQUE, active INTEGER, history INTEGER, reactions INTEGER);
-        INSERT INTO links VALUES ('300','301',1,0,1), ('400','402',1,0,1), ('401','403',1,0,0);
+        CREATE TABLE links(discord TEXT PRIMARY KEY, fluxer TEXT UNIQUE, active INTEGER, history INTEGER, reactions INTEGER, relay INTEGER);
+        INSERT INTO links VALUES ('300','301',1,0,1,1), ('400','402',1,0,1,1), ('401','403',1,0,0,1);
     """)
     channel = NS(id=101, guild=NS(id=100))
     messages = {}
@@ -125,6 +126,24 @@ def fx():
 
 def event(mid=600, **overrides):
     return NS(**{"message_id": mid, "guild_id": 100, "channel_id": 101, **overrides})
+
+
+@pytest.mark.asyncio
+async def test_posts_use_only_imported_native_stickers(fx):
+    fx.db.executescript("""
+        CREATE TABLE sticker_links(discord TEXT PRIMARY KEY,fluxer TEXT);
+        INSERT INTO sticker_links VALUES('3001','4001'),('3002','4001'),('3003','4003');
+    """)
+    first = fx.message(stickers=[NS(id=x) for x in [3001, 3002, 3003, 3004]])
+    await fx.handlers["on_message"](first)
+    await fx.m.sync()
+    post = next(body for method, _, body in fx.t.calls if method == "POST")
+    assert post["sticker_ids"] == ["4001", "4003"]
+    first.content = "edited"
+    await fx.handlers["on_raw_message_edit"](event())
+    await fx.m.sync()
+    patch = next(body for method, _, body in fx.t.calls if method == "PATCH")
+    assert "sticker_ids" not in patch
 
 
 @pytest.mark.asyncio
@@ -221,14 +240,20 @@ async def test_author_only_search_resume_and_withdrawal(fx):
     await fx.m.sync()
     (route,) = fx.search.call_args.args
     assert route.url.endswith("/guilds/100/messages/search")
+    assert route.method == "GET"
     params = fx.search.call_args.kwargs["params"]
     assert (
         params["author_id"] == "300"
         and params["channel_id"] == "101"
+        and params["sort_by"] == "timestamp"
+        and params["limit"] == 25
         and params["sort_order"] == "asc"
     )
     assert [a.args[0] for a in fx.source.fetch_message.call_args_list] == [601, 602]
     assert "stale" not in str(fx.t.calls)
+    assert all(
+        body["flags"] == 4096 for method, _, body in fx.t.calls if method == "POST"
+    )
     new = Mirror(fx.m.bot, fx.db, fx.t, {**CONFIG, "static_bots": []})
     await new.sync()
     assert fx.search.call_args.kwargs["params"]["min_id"] == "602"
@@ -411,3 +436,85 @@ async def test_reconnect_catchup_never_reads_pre_consent_history(fx):
     assert not fx.db.execute("SELECT 1 FROM mirror_cursor").fetchone()
     await relay.sync()
     assert fx.search.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_roles_only_no_live_history_reactions_or_recovery(fx):
+    fx.db.executescript("""
+        CREATE TABLE consent(fluxer TEXT PRIMARY KEY, granted INTEGER);
+        INSERT INTO consent VALUES('402', 1735689600);
+        INSERT INTO mirror_heartbeat VALUES(1, 1735689500);
+        UPDATE links SET relay=0 WHERE discord='400';
+    """)
+    relay = Mirror(fx.m.bot, fx.db, fx.t, {**CONFIG, "static_bots": []})
+    await relay.sync()
+    assert not fx.search.called
+    fx.db.execute("UPDATE links SET history=1,reactions=1 WHERE discord='400'")
+    await relay.on_message(fx.message(601, uid=400))
+    await relay.sync()
+    assert (
+        not fx.search.called and not fx.t.calls and not fx.source.fetch_message.called
+    )
+    assert not fx.db.execute(
+        "SELECT 1 FROM mirror_cursor WHERE author='400'"
+    ).fetchone()
+    assert (
+        fx.db.execute("SELECT active FROM links WHERE discord='400'").fetchone()[0] == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_role_link_survives_message_opt_out(fx):
+    fx.m.static.clear()
+    fx.db.execute("UPDATE links SET history=1 WHERE discord='400'")
+    await fx.m.on_message(fx.message(600, reactions=[Reaction()]))
+    await fx.m.on_message(fx.message(601, uid=400))
+    await fx.m.sync()
+    assert fx.t.posts == 2 and "👍" in str(fx.t.calls)
+    assert fx.db.execute("SELECT 1 FROM mirror_cursor WHERE author='400'").fetchone()
+    await fx.m.on_message(fx.message(602, uid=400))
+    fx.db.execute("UPDATE links SET relay=0 WHERE discord='400'")
+    assert (
+        fx.db.execute("SELECT active FROM links WHERE discord='400'").fetchone()[0] == 1
+    )
+    assert not fx.db.execute(
+        "SELECT 1 FROM mirror_cursor WHERE author='400'"
+    ).fetchone()
+    await fx.m.sync()
+    assert not fx.m._record("601") and fx.m._record("600")
+    assert fx.t.posts == 2
+    assert fx.t.calls[-1][0] == "PATCH" and "👍" not in str(fx.t.calls[-1])
+    assert not fx.db.execute("SELECT 1 FROM mirror_work").fetchone()
+    assert not fx.db.execute(
+        "SELECT 1 FROM mirror_reactors WHERE actor='400'"
+    ).fetchone()
+
+
+@pytest.mark.asyncio
+async def test_silent_history_batch_leaves_budget_for_live(fx, monkeypatch):
+    sleeper = AsyncMock()
+    monkeypatch.setattr("mirror.asyncio.sleep", sleeper)
+    fx.m.static.clear()
+    fx.db.execute("UPDATE links SET history=1 WHERE discord='300'")
+    for mid in range(600, 608):
+        fx.message(mid)
+    fx.search.return_value = {
+        "messages": [
+            [{"id": str(i), "channel_id": "101", "author": {"id": "300"}}]
+            for i in range(600, 608)
+        ]
+    }
+    await fx.m.on_message(fx.message(800, created_at=datetime.now(UTC)))
+    await fx.m.sync()
+    posts = [body for verb, _, body in fx.t.calls if verb == "POST"]
+    assert len(posts) == 7 and sum(p.get("flags", 0) == 4096 for p in posts) == 6
+    assert posts[0]["nonce"] == "dc-800" and not posts[0].get("flags")
+    assert sleeper.await_count == 5
+    assert (
+        fx.db.execute("SELECT count(*) FROM mirror_work WHERE op='history'").fetchone()[
+            0
+        ]
+        == 2
+    )
+    await fx.m.sync()
+    assert fx.t.posts == 9

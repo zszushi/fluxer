@@ -19,6 +19,8 @@ import discord
 from discord.http import Route
 
 log = logging.getLogger(__name__)
+SUPPRESS_NOTIFICATIONS = 1 << 12
+HISTORY_BATCH = 6
 SNOWFLAKE = re.compile(r"[1-9][0-9]{0,19}")
 WEBHOOK = re.compile(r"/api(?:/v[0-9]+)?/webhooks/([1-9][0-9]{0,19})/[A-Za-z0-9._~-]+")
 # Never dereference user-supplied media, signed URLs, interaction URLs or webhook tokens.
@@ -216,8 +218,8 @@ class Mirror:
                 hook TEXT PRIMARY KEY, destination TEXT NOT NULL
             );
             -- A quick re-link must not cancel the previous withdrawal or replay pending work.
-            CREATE TRIGGER IF NOT EXISTS mirror_revoke AFTER UPDATE OF active ON links
-            WHEN OLD.active=1 AND NEW.active=0
+            CREATE TRIGGER IF NOT EXISTS mirror_revoke AFTER UPDATE OF active,relay ON links
+            WHEN (OLD.active=1 AND NEW.active=0) OR (OLD.relay=1 AND NEW.relay=0)
             BEGIN
                 UPDATE mirror_work SET op='delete',revision=revision+1,due=0 WHERE author=OLD.discord;
                 INSERT INTO mirror_work(source,channel,op)
@@ -270,7 +272,8 @@ class Mirror:
 
     def _linked(self, author, *, history=False):
         row = self.db.execute(
-            "SELECT fluxer,history FROM links WHERE discord=? AND active=1", (author,)
+            "SELECT fluxer,history FROM links WHERE discord=? AND active=1 AND relay=1",
+            (author,),
         ).fetchone()
         return snowflake(row[0]) if row and (not history or row[1]) else None
 
@@ -413,11 +416,32 @@ class Mirror:
             if re.fullmatch(r"[a-zA-Z0-9_]{2,32}", name)
         }
 
+    def _sticker_ids(self, message):
+        stickers = getattr(message, "stickers", None)
+        if (
+            not stickers
+            or message.author.bot
+            or not self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sticker_links'"
+            ).fetchone()
+        ):
+            return []
+        result = []
+        for item in stickers:
+            row = self.db.execute(
+                "SELECT fluxer FROM sticker_links WHERE discord=?", (str(item.id),)
+            ).fetchone()
+            if row and row[0] not in result:
+                result.append(snowflake(row[0]))
+                if len(result) == 3:
+                    break
+        return result
+
     async def _counts(self, message, emojis, refs):
         allowed = {
             str(row[0])
             for row in self.db.execute(
-                "SELECT discord FROM links WHERE active=1 AND reactions=1"
+                "SELECT discord FROM links WHERE active=1 AND relay=1 AND reactions=1"
             )
         }
         actors, counts = set(), Counter()
@@ -518,7 +542,7 @@ class Mirror:
             return await self._delete(source, row)
         if any(
             not self.db.execute(
-                "SELECT 1 FROM links WHERE discord=? AND active=1 AND reactions=1",
+                "SELECT 1 FROM links WHERE discord=? AND active=1 AND relay=1 AND reactions=1",
                 (actor,),
             ).fetchone()
             for actor in actors
@@ -532,16 +556,27 @@ class Mirror:
                     # Respect Fluxer moderation. Keep the mapping to suppress backfill.
                     digest = row[5]
         else:
-            try:
-                result = await self._api(channel, "POST", payload=data)
-            except MirrorError as error:
-                if "message_reference" not in data or str(error) not in (
-                    "Fluxer HTTP 400",
-                    "Fluxer HTTP 404",
-                ):
-                    raise
-                data.pop("message_reference")
-                result = await self._api(channel, "POST", payload=data)
+            # History is silent. Also silence older live events replayed after an outage.
+            if history or message.created_at.timestamp() < time.time() - 120:
+                data["flags"] = SUPPRESS_NOTIFICATIONS
+            stickers = self._sticker_ids(message)
+            if stickers:
+                data["sticker_ids"] = stickers
+            # References and stickers may have been deleted on Fluxer. Only
+            # retry definite rejections, never ambiguous network failures.
+            while True:
+                try:
+                    result = await self._api(channel, "POST", payload=data)
+                    break
+                except MirrorError as error:
+                    if str(error) not in ("Fluxer HTTP 400", "Fluxer HTTP 404"):
+                        raise
+                    if "message_reference" in data:
+                        data.pop("message_reference")
+                    elif "sticker_ids" in data:
+                        data.pop("sticker_ids")
+                    else:
+                        raise
             target = snowflake(result["id"])
         with self.db:
             self.db.execute(
@@ -648,7 +683,7 @@ class Mirror:
         authors = {
             (str(d), str(f))
             for d, f in self.db.execute(
-                "SELECT discord, fluxer FROM links WHERE active=1 AND history=1"
+                "SELECT discord, fluxer FROM links WHERE active=1 AND relay=1 AND history=1"
             )
         }
         authors.update((uid, "bot") for uid in self.static)
@@ -668,7 +703,7 @@ class Mirror:
                         datetime.fromtimestamp(previous[0] - 30, UTC)
                     )
                     for author, owner in self.db.execute(
-                        "SELECT discord,fluxer FROM links WHERE active=1 AND history=0"
+                        "SELECT discord,fluxer FROM links WHERE active=1 AND relay=1 AND history=0"
                     ):
                         floor = self._grant_floor(owner)
                         if floor is not None:
@@ -715,13 +750,13 @@ class Mirror:
                 INSERT OR IGNORE INTO mirror_work(source, channel, op)
                 SELECT DISTINCT m.source, m.channel, 'refresh' FROM mirror_messages m
                 JOIN mirror_reactors r ON m.source=r.source
-                LEFT JOIN links l ON r.actor=l.discord AND l.active=1 AND l.reactions=1
+                LEFT JOIN links l ON r.actor=l.discord AND l.active=1 AND l.relay=1 AND l.reactions=1
                 WHERE l.discord IS NULL
             """)
             self.db.execute("""
                 INSERT INTO mirror_work(source, channel, op)
                 SELECT m.source, m.channel, 'delete' FROM mirror_messages m
-                LEFT JOIN links l ON m.author=l.discord AND m.owner=l.fluxer AND l.active=1
+                LEFT JOIN links l ON m.author=l.discord AND m.owner=l.fluxer AND l.active=1 AND l.relay=1
                 WHERE m.owner!='bot' AND (l.discord IS NULL OR (m.historical=1 AND l.history!=1))
                 ON CONFLICT(source) DO UPDATE SET op='delete'
             """)
@@ -759,7 +794,7 @@ class Mirror:
             self._reconcile()
             pending = self.db.execute("SELECT count(*) FROM mirror_work").fetchone()[0]
             if (
-                pending < 50
+                pending < HISTORY_BATCH * 2
                 and not self.db.execute(
                     "SELECT 1 FROM mirror_work WHERE op='delete' AND due<=?",
                     (time.time(),),
@@ -768,7 +803,7 @@ class Mirror:
                 searches = self.db.execute(
                     """
                     SELECT author,owner,channel,last FROM mirror_cursor WHERE due<=?
-                    ORDER BY due,rowid LIMIT 3
+                    ORDER BY due,rowid LIMIT 1
                 """,
                     (time.time(),),
                 ).fetchall()
@@ -795,13 +830,20 @@ class Mirror:
                 """
                 SELECT source,channel,author,op,revision FROM mirror_work WHERE due<=?
                 ORDER BY CASE op WHEN 'delete' THEN 0 WHEN 'refresh' THEN 1
-                    WHEN 'audit' THEN 3 ELSE 2 END, length(source),source LIMIT 25
+                    WHEN 'history' THEN 3 WHEN 'audit' THEN 4 ELSE 2 END, length(source),source LIMIT 25
             """,
                 (time.time(),),
             ).fetchall()
+            budget = HISTORY_BATCH
             for source, channel, author, op, revision in work:
                 if time.monotonic() < self.retry_at:
                     break
+                if op == "history":
+                    if not budget:
+                        continue
+                    if budget < HISTORY_BATCH:
+                        await asyncio.sleep(0.3)
+                    budget -= 1
                 if not self.db.execute(
                     "SELECT 1 FROM mirror_work WHERE source=? AND revision=?",
                     (source, revision),
