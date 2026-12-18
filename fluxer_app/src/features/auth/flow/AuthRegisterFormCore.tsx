@@ -157,7 +157,9 @@ export const AuthRegisterFormCore = observer(function AuthRegisterFormCore({
 		[location.search],
 	);
 	const registrationTarget = useMemo(() => instanceTargetFromSnapshot(runtimeSnapshot), [runtimeSnapshot]);
-	const isPublicRegistrationClosed = runtimeSnapshot.registration.mode === 'closed' && !registrationUrlCode;
+	// The setup wizard supplies a separate token that the API checks before creating the first admin.
+	const isPublicRegistrationClosed =
+		runtimeSnapshot.registration.mode === 'closed' && !registrationUrlCode && !setupToken;
 	const [ageBlocked] = useState(() => isAgeBlocked());
 	const collectDateOfBirth = asksDateOfBirthAtSignUp(runtimeSnapshot);
 	const {getRegisterFormDraft, setRegisterFormDraft, clearRegisterFormDraft} = useAuthRegisterDraftContext();

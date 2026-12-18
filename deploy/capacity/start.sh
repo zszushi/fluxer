@@ -12,6 +12,6 @@ size=$(df -B1 --output=size /srv/fluxer | tail -1)
 (( size >= 130000000000 && size <= 165000000000 )) || { echo "Expected a 150 GB filesystem" >&2; exit 1; }
 mkdir -p /srv/fluxer/data
 version=2026.1217.200741
-make image BASE="ghcr.io/fluxerapp/fluxer:$version" ONLY=api IMAGE="localhost/fluxer:$version-capacity"
+make image BASE="ghcr.io/fluxerapp/fluxer:$version" ONLY=api,app IMAGE="localhost/fluxer:$version-capacity"
 docker compose -f deploy/capacity/compose.yaml config --quiet
 docker compose -f deploy/capacity/compose.yaml up -d --wait --wait-timeout 420
