@@ -18,6 +18,7 @@ const choice = z.strictObject({
 	as_self: z.boolean(),
 	history: z.boolean(),
 	reactions: z.boolean(),
+	native_reactions: z.boolean(),
 });
 const root = '/users/@me/discord-link';
 const options = () =>
@@ -52,14 +53,17 @@ export function DiscordLinkController(app: HonoApp) {
 		try {
 			if (
 				action === 'confirm' &&
-				(body.messages !== body.as_self || (body.messages && !process.env.DISCORD_NATIVE_DIR))
+				(body.messages !== body.as_self ||
+					body.native_reactions !== body.reactions ||
+					(body.reactions && !body.messages) ||
+					(body.messages && !process.env.DISCORD_NATIVE_DIR))
 			)
 				return c.json({error: 'invalid_consent'}, 409);
 			if (action === 'remove' || (action === 'confirm' && !body.messages)) revokeGrant(user.id.toString());
 			const result = await relay(key, action, {...body, fluxer: user.id.toString(), binding});
 			if (result.error) return c.json({error: 'not_available'}, 409);
 			if (action === 'confirm' && body.messages && result.ok === true)
-				setGrant(user.id.toString(), String(body.discord), body.history === true);
+				setGrant(user.id.toString(), String(body.discord), body.history === true, body.native_reactions === true);
 			return c.json(result);
 		} catch {
 			return c.json({error: 'bridge_unavailable'}, 503);

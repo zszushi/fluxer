@@ -137,16 +137,13 @@ def render(message, guild, channel, owner, reactions, parent=None, emojis=None):
     return payload
 
 
-def native_text(message, guild, channel, emojis, reactions, stickers):
-    """Original text and optional compact reaction counts. Never construct embeds."""
+def native_text(message, guild, channel, emojis, stickers):
+    """The original text only. Reactions use separate per-member operations."""
     text = PRIVATE_LINK.sub("［元の投稿を参照］", message.content or "")
     text = CUSTOM_EMOJI.sub(lambda m: emojis.get(m[2], f":{m[1]}:"), text)
     text = IDENTIFIER.sub("［Discordメンション］", text)
     text = re.sub(r"@(everyone|here)\b", r"＠\1", text)
     suffix = ""
-    if reactions:
-        summary = "  ".join(f"{symbol} ×{n}" for symbol, n in sorted(reactions.items()))
-        suffix = "\n" + clip(summary, 300)
     if (
         message.attachments
         or len(getattr(message, "stickers", [])) > len(stickers)
@@ -245,6 +242,26 @@ class Mirror:
                 hook TEXT PRIMARY KEY, destination TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS native_grants(discord TEXT PRIMARY KEY,fluxer TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS native_reaction_grants(discord TEXT PRIMARY KEY,fluxer TEXT NOT NULL);
+            CREATE TEMP VIEW IF NOT EXISTS mirror_allowed_reactors AS
+                SELECT l.discord,l.fluxer FROM links l
+                JOIN native_grants g ON g.discord=l.discord AND g.fluxer=l.fluxer
+                JOIN native_reaction_grants r ON r.discord=l.discord AND r.fluxer=l.fluxer
+                WHERE l.active=1 AND l.relay=1 AND l.reactions=1;
+            CREATE TABLE IF NOT EXISTS mirror_reaction_scans(
+                source TEXT PRIMARY KEY, priority INTEGER, due REAL DEFAULT 0, revision INTEGER DEFAULT 0
+            );
+            -- remote = -1 denotes a request with uncertain outcome. Retry using the same key.
+            CREATE TABLE IF NOT EXISTS mirror_reaction_state(
+                source TEXT, actor TEXT, owner TEXT, emoji TEXT, desired INTEGER, remote INTEGER DEFAULT 0,
+                due REAL DEFAULT 0, PRIMARY KEY(source,actor,owner,emoji)
+            );
+            CREATE TABLE IF NOT EXISTS mirror_reaction_seen(discord TEXT PRIMARY KEY, fluxer TEXT);
+            CREATE TABLE IF NOT EXISTS mirror_reaction_hints(source TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS mirror_reaction_sweep(id INTEGER PRIMARY KEY,cursor INTEGER,emoji_hash TEXT);
+            CREATE TRIGGER IF NOT EXISTS mirror_reaction_regrant AFTER DELETE ON native_reaction_grants BEGIN
+                DELETE FROM mirror_reaction_seen WHERE discord=OLD.discord;
+            END;
             CREATE TABLE IF NOT EXISTS mirror_native_pending(
                 source TEXT PRIMARY KEY, channel TEXT, author TEXT, owner TEXT, destination TEXT, historical INTEGER
             );
@@ -395,7 +412,281 @@ class Mirror:
             await self._event(payload, source, "delete")
 
     async def _reaction(self, payload):
+        if self.native:
+            if self._scope(payload.guild_id, payload.channel_id):
+                source = str(payload.message_id)
+                row = self._record(source)
+                if (
+                    row
+                    and row[0] == str(payload.channel_id)
+                    and row[4].startswith("native:")
+                ) or (
+                    not row
+                    and self.db.execute(
+                        "SELECT 1 FROM mirror_work WHERE source=? AND channel=?",
+                        (source, str(payload.channel_id)),
+                    ).fetchone()
+                ):
+                    with self.db:
+                        self._schedule_reactions(source, 0)
+            return
         await self._event(payload, payload.message_id)
+
+    def _schedule_reactions(self, source, priority):
+        self.db.execute(
+            """
+            INSERT INTO mirror_reaction_scans(source,priority) VALUES(?,?)
+            ON CONFLICT(source) DO UPDATE SET priority=min(priority,excluded.priority),
+                due=0, revision=revision+1
+        """,
+            (source, priority),
+        )
+
+    def _reaction_grants(self):
+        return dict(
+            self.db.execute("SELECT discord,fluxer FROM mirror_allowed_reactors")
+        )
+
+    def _prepare_reactions(self, emojis):
+        """Rescan native receipts on new consents and emoji mapping changes, separately from history."""
+        with self.db:
+            allowed = self._reaction_grants()
+            seen = dict(
+                self.db.execute("SELECT discord,fluxer FROM mirror_reaction_seen")
+            )
+            state = self.db.execute(
+                "SELECT cursor,emoji_hash FROM mirror_reaction_sweep WHERE id=1"
+            ).fetchone()
+            fingerprint = hashlib.sha256(
+                json.dumps(emojis, sort_keys=True).encode()
+            ).hexdigest()
+            if allowed != seen:
+                self.db.execute("DELETE FROM mirror_reaction_seen")
+                self.db.executemany(
+                    "INSERT INTO mirror_reaction_seen VALUES (?,?)", allowed.items()
+                )
+            cursor = state[0] if state else 0
+            if allowed and (
+                not state or state[1] != fingerprint or allowed.items() - seen.items()
+            ):
+                cursor = self.db.execute(
+                    "SELECT COALESCE(MAX(rowid),0) FROM mirror_messages"
+                ).fetchone()[0]
+                # Old text summaries are gone; retain only their source IDs to visit before general history.
+                self.db.execute("""
+                    INSERT INTO mirror_reaction_scans(source,priority)
+                    SELECT source,1 FROM mirror_reaction_hints WHERE 1
+                    ON CONFLICT(source) DO UPDATE SET priority=min(priority,1),due=0
+                """)
+            if not allowed:
+                cursor = 0
+                self.db.execute("DELETE FROM mirror_reaction_scans")
+            if (
+                cursor
+                and not self.db.execute(
+                    "SELECT 1 FROM mirror_reaction_scans WHERE priority=2 LIMIT 1 OFFSET 7"
+                ).fetchone()
+            ):
+                rows = self.db.execute(
+                    """
+                    SELECT rowid,source FROM mirror_messages WHERE rowid<=? AND hook LIKE 'native:%'
+                    AND source NOT IN (SELECT source FROM mirror_reaction_hints)
+                    ORDER BY rowid DESC LIMIT 2
+                """,
+                    (cursor,),
+                ).fetchall()
+                for _, source in rows:
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO mirror_reaction_scans(source,priority) VALUES (?,2)",
+                        (source,),
+                    )
+                cursor = rows[-1][0] - 1 if rows else 0
+            self.db.execute(
+                "INSERT OR REPLACE INTO mirror_reaction_sweep VALUES(1,?,?)",
+                (cursor, fingerprint),
+            )
+            # Withdrawals do not depend on a Discord read, or on the source author's own consent.
+            self.db.execute("""
+                UPDATE mirror_reaction_state SET desired=0,due=0 WHERE desired=1 AND NOT EXISTS (
+                    SELECT 1 FROM mirror_allowed_reactors a WHERE a.discord=actor AND a.fluxer=owner)
+            """)
+            self.db.execute(
+                "DELETE FROM mirror_reaction_state WHERE remote=0 AND desired=0"
+            )
+
+    async def _scan_reactions(self, source, revision, emojis):
+        row = self._record(source)
+        allowed = self._reaction_grants()
+        wanted = set()
+        if row and allowed:
+            channel = self.bot.get_channel(int(row[0]))
+            if (
+                not channel
+                or not self._scope(channel.guild.id, row[0])
+                or str(channel.id) != row[0]
+            ):
+                raise MirrorError("reaction channel unavailable")
+            try:
+                message = await channel.fetch_message(int(source))
+            except discord.NotFound as exc:
+                if exc.code != 10008:
+                    raise
+                self._queue(source, row[0], "delete")
+                return
+            if (
+                str(message.author.id) != row[1]
+                or str(message.id) != source
+                or message.webhook_id
+            ):
+                raise MirrorError("reaction source changed")
+            for reaction in message.reactions:
+                if isinstance(reaction.emoji, str):
+                    label = reaction.emoji
+                    if not label or label.isascii() or ":" in label or len(label) > 64:
+                        continue
+                else:
+                    mapped = CUSTOM_EMOJI.fullmatch(
+                        emojis.get(str(reaction.emoji.id), "")
+                    )
+                    if not mapped:
+                        continue
+                    label = f"{mapped[1]}:{mapped[2]}"
+                for kind in (discord.ReactionType.normal, discord.ReactionType.burst):
+                    if kind == discord.ReactionType.burst and not reaction.burst_count:
+                        continue
+                    async for user in reaction.users(limit=None, type=kind):
+                        actor = str(user.id)
+                        if not user.bot and actor in allowed:
+                            wanted.add((actor, allowed[actor], label))
+        with self.db:
+            # A concurrent add/remove supersedes this snapshot. A failed scan changes nothing.
+            if not self.db.execute(
+                "DELETE FROM mirror_reaction_scans WHERE source=? AND revision=?",
+                (source, revision),
+            ).rowcount:
+                return
+            allowed = self._reaction_grants()
+            wanted = {item for item in wanted if allowed.get(item[0]) == item[1]}
+            previous = {
+                tuple(r)
+                for r in self.db.execute(
+                    "SELECT actor,owner,emoji FROM mirror_reaction_state WHERE source=? AND desired=1",
+                    (source,),
+                )
+            }
+            self.db.executemany(
+                """
+                INSERT INTO mirror_reaction_state(source,actor,owner,emoji,desired) VALUES(?,?,?,?,1)
+                ON CONFLICT(source,actor,owner,emoji) DO UPDATE SET desired=1,due=0
+            """,
+                [(source, *item) for item in wanted - previous],
+            )
+            self.db.executemany(
+                """
+                UPDATE mirror_reaction_state SET desired=0,due=0 WHERE source=? AND actor=? AND owner=? AND emoji=?
+            """,
+                [(source, *item) for item in previous - wanted],
+            )
+            self.db.execute(
+                "DELETE FROM mirror_reaction_state WHERE source=? AND desired=0 AND remote=0",
+                (source,),
+            )
+
+    async def _push_reactions(self):
+        changes = self.db.execute(
+            """
+            SELECT r.rowid,r.source,r.actor,r.owner,r.emoji,r.desired,m.channel,m.hook,m.historical
+            FROM mirror_reaction_state r JOIN mirror_messages m ON m.source=r.source
+            WHERE r.desired!=r.remote AND r.due<=? AND m.hook LIKE 'native:%'
+            AND NOT EXISTS(SELECT 1 FROM mirror_work w WHERE w.source=r.source AND w.op='delete')
+            ORDER BY r.desired,r.due,r.rowid LIMIT 5
+        """,
+            (time.time(),),
+        ).fetchall()
+        for key, source, actor, owner, emoji, add, channel, hook, history in changes:
+            if add and (
+                self._reaction_grants().get(actor) != owner
+                or self.db.execute(
+                    "SELECT 1 FROM mirror_reaction_scans WHERE source=? AND priority=0",
+                    (source,),
+                ).fetchone()
+            ):
+                continue
+            # Ambiguous writes stay pending across restarts; consent withdrawal reverses them.
+            with self.db:
+                self.db.execute(
+                    "UPDATE mirror_reaction_state SET remote=-1,due=? WHERE rowid=?",
+                    (time.time() + 30, key),
+                )
+            try:
+                result = await self._native_call(
+                    {
+                        "op": "react" if add else "unreact",
+                        "source": source,
+                        "author": actor,
+                        "owner": owner,
+                        "channel": channel,
+                        "destination": hook[7:],
+                        "historical": bool(history),
+                        "emoji": emoji,
+                    }
+                )
+                if result != source:
+                    raise MirrorError("reaction receipt mismatch")
+            except (
+                MirrorError,
+                aiohttp.ClientError,
+                TimeoutError,
+                ValueError,
+                KeyError,
+                TypeError,
+            ) as exc:
+                self._error("reaction delivery", exc)
+                continue
+            with self.db:
+                if add:
+                    self.db.execute(
+                        "UPDATE mirror_reaction_state SET remote=1,due=0 WHERE rowid=?",
+                        (key,),
+                    )
+                else:
+                    self.db.execute(
+                        "DELETE FROM mirror_reaction_state WHERE rowid=?", (key,)
+                    )
+
+    async def _sync_reactions(self):
+        emojis = self._emoji_map()
+        self._prepare_reactions(emojis)
+        scans = self.db.execute(
+            """
+            SELECT source,revision FROM mirror_reaction_scans WHERE due<=? ORDER BY priority,rowid LIMIT 2
+        """,
+            (time.time(),),
+        ).fetchall()
+        for source, revision in scans:
+            try:
+                async with asyncio.timeout(4):
+                    await self._scan_reactions(source, revision, emojis)
+            except (
+                discord.DiscordException,
+                MirrorError,
+                aiohttp.ClientError,
+                TimeoutError,
+                KeyError,
+                ValueError,
+                TypeError,
+            ) as exc:
+                self._error("reaction scan", exc)
+                with self.db:
+                    self.db.execute(
+                        "UPDATE mirror_reaction_scans SET due=? WHERE source=? AND revision=?",
+                        (time.time() + 30, source, revision),
+                    )
+        try:
+            async with asyncio.timeout(5):
+                await self._push_reactions()
+        except TimeoutError:
+            self._error("reaction delivery", MirrorError("time budget exhausted"))
 
     async def _api(self, channel, method, message_id=None, payload=None):
         hook, _ = self.channels[channel]
@@ -524,6 +815,15 @@ class Mirror:
             await self._api(channel, "DELETE", target)
         with self.db:
             self.db.execute("DELETE FROM mirror_messages WHERE source=?", (source,))
+            self.db.execute(
+                "DELETE FROM mirror_reaction_hints WHERE source=?", (source,)
+            )
+            self.db.execute(
+                "DELETE FROM mirror_reaction_scans WHERE source=?", (source,)
+            )
+            self.db.execute(
+                "DELETE FROM mirror_reaction_state WHERE source=?", (source,)
+            )
             self.db.execute(
                 "DELETE FROM mirror_native_pending WHERE source=?", (source,)
             )
@@ -656,15 +956,14 @@ class Mirror:
             if owner != "bot"
             else set()
         )
-        counts, actors = await self._counts(message, emojis, refs)
         if self.native:
+            actors = set()
             stickers = self._sticker_ids(message)
             editable = {
-                "content": native_text(
-                    message, self.guild, channel, emojis, counts, stickers
-                )
+                "content": native_text(message, self.guild, channel, emojis, stickers)
             }
         else:
+            counts, actors = await self._counts(message, emojis, refs)
             data = render(
                 message,
                 self.guild,
@@ -800,6 +1099,13 @@ class Mirror:
                 "INSERT INTO mirror_reactors VALUES (?,?)",
                 [(source, actor) for actor in actors],
             )
+            if self.native and (
+                message.reactions
+                or self.db.execute(
+                    "SELECT 1 FROM mirror_reaction_state WHERE source=?", (source,)
+                ).fetchone()
+            ):
+                self._schedule_reactions(source, 1)
             self.db.execute("DELETE FROM mirror_emoji_refs WHERE source=?", (source,))
             self.db.executemany(
                 "INSERT INTO mirror_emoji_refs VALUES (?,?,?)",
@@ -956,7 +1262,8 @@ class Mirror:
             self.db.executemany(
                 "INSERT INTO mirror_cursor VALUES (?,?,?,NULL,0)", eligible - cursors
             )
-            self.db.execute("""
+            if not self.native:
+                self.db.execute("""
                 INSERT OR IGNORE INTO mirror_work(source, channel, op)
                 SELECT DISTINCT m.source, m.channel, 'refresh' FROM mirror_messages m
                 JOIN mirror_reactors r ON m.source=r.source
@@ -964,6 +1271,20 @@ class Mirror:
                 WHERE l.discord IS NULL
             """)
             if self.native:
+                # Retire pre-upgrade reaction summaries via normal, manual-edit-safe edits.
+                self.db.execute("""
+                    INSERT OR IGNORE INTO mirror_reaction_hints(source)
+                    SELECT DISTINCT m.source FROM mirror_reactors r JOIN mirror_messages m ON m.source=r.source
+                    WHERE m.hook LIKE 'native:%'
+                """)
+                self.db.execute("""
+                    INSERT OR IGNORE INTO mirror_work(source,channel,op)
+                    SELECT DISTINCT m.source,m.channel,'audit' FROM mirror_messages m
+                    JOIN mirror_reactors r ON r.source=m.source
+                    JOIN native_grants g ON g.discord=m.author AND g.fluxer=m.owner
+                    LEFT JOIN mirror_work w ON w.source=m.source
+                    WHERE m.hook LIKE 'native:%' AND w.source IS NULL LIMIT 2
+                """)
                 self.db.execute("""
                     INSERT INTO mirror_work(source,channel,author,op)
                     SELECT m.source,m.channel,m.author,'migration' FROM mirror_messages m
@@ -1018,7 +1339,7 @@ class Mirror:
         async with self.lock:
             self._reconcile()
             pending = self.db.execute(
-                "SELECT count(*) FROM mirror_authorized"
+                "SELECT count(*) FROM mirror_authorized WHERE op!='audit'"
                 if self.native
                 else "SELECT count(*) FROM mirror_work"
             ).fetchone()[0]
@@ -1109,3 +1430,5 @@ class Mirror:
                             (source, revision),
                         )
             await self._cleanup_old()
+            if self.native:
+                await self._sync_reactions()

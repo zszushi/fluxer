@@ -531,6 +531,8 @@ def native(fx, monkeypatch):
         assert http is fx.t and c is config
         assert "embeds" not in payload
         calls.append(payload)
+        if payload["op"] in ("react", "unreact"):
+            return {"id": payload["source"]}
         return {"id": payload.get("target", str(1000 + int(payload["source"])))}
 
     transport = NS(deliver=AsyncMock(side_effect=send))
@@ -655,7 +657,7 @@ async def test_native_no_webhooks_or_bots_replies_stickers_and_text(fx, native):
     await native.m.sync()
     assert len(native.calls) == 2
     a, b = native.calls
-    assert a["content"] == "こんにちは <:blob:702>\n👍 ×1"
+    assert a["content"] == "こんにちは <:blob:702>"
     assert a["sticker_ids"] == ["445"] and not a["historical"]
     assert (
         b["reply"] == "1600"
@@ -739,3 +741,178 @@ async def test_twenty_legacy_copies_migrate_once_across_restarts(
         assert body["source"] == str(600 + offset) and body["historical"]
         if offset:
             assert body["reply"] == str(1599 + offset)
+
+
+def allow_reactions(fx, native):
+    native.grant("300")
+    native.grant("400")
+    fx.db.execute("INSERT INTO native_reaction_grants VALUES ('400','402')")
+
+
+@pytest.mark.asyncio
+async def test_native_cross_author_reactions_and_revocation(fx, native):
+    allow_reactions(fx, native)
+    native.grant("401")
+    fx.db.execute("INSERT INTO native_reaction_grants VALUES ('401','403')")
+    await native.m.on_message(fx.message(reactions=[Reaction()]))
+    await native.m.sync()
+    assert len(native.calls) == 2
+    first, reaction = native.calls
+    assert first["content"] == "こんにちは" and first["owner"] == "301"
+    assert reaction == {
+        "op": "react",
+        "channel": "101",
+        "destination": "202",
+        "source": "600",
+        "author": "400",
+        "owner": "402",
+        "historical": False,
+        "emoji": "👍",
+    }
+    await native.restart().sync()
+    assert len(native.calls) == 2
+    # Revoke even with no connection to Discord. The posting member remains opted in.
+    fx.db.execute("UPDATE links SET reactions=0 WHERE discord='400'")
+    fx.source.fetch_message.side_effect = TimeoutError()
+    await native.restart().sync()
+    assert native.calls[-1] == {**reaction, "op": "unreact"}
+    assert native.m._record("600")
+    assert not fx.db.execute("SELECT 1 FROM mirror_reaction_state").fetchone()
+
+
+@pytest.mark.asyncio
+async def test_native_reaction_grants_only_then_rescan(fx, native):
+    native.grant()
+    await native.m.on_message(fx.message(reactions=[Reaction()]))
+    await native.m.sync()
+    fx.db.execute("INSERT INTO native_reaction_grants VALUES ('400','402')")
+    await native.m.sync()
+    assert len(native.calls) == 1
+    native.grant("400")
+    await native.restart().sync()
+    assert native.calls[-1]["op"] == "react"
+    fx.db.execute("DELETE FROM native_reaction_grants")
+    await native.m.sync()
+    assert native.calls[-1]["op"] == "unreact"
+    fx.db.execute("INSERT INTO native_reaction_grants VALUES ('400','403')")
+    await native.m.sync()
+    assert len(native.calls) == 3
+    fx.db.execute("UPDATE native_reaction_grants SET fluxer='402' WHERE discord='400'")
+    await native.m.sync()
+    assert native.calls[-1]["op"] == "react"
+    fx.db.execute("DELETE FROM native_grants WHERE discord='400'")
+    await native.m.sync()
+    assert native.calls[-1]["op"] == "unreact"
+
+
+@pytest.mark.asyncio
+async def test_native_reaction_events_custom_map_clear_and_unicode(fx, native):
+    allow_reactions(fx, native)
+    native.m.install()
+    first = fx.message()
+    await native.m.on_message(first)
+    await native.m.sync()
+    custom = Reaction()
+    custom.emoji = NS(name="original", id=700)
+    first.reactions = [custom, Reaction()]
+    await fx.handlers["on_raw_reaction_add"](event())
+    await native.m.sync()
+    assert [q.get("emoji") for q in native.calls] == [None, "👍"]
+    fx.db.executescript("""
+        CREATE TABLE emoji_links(discord TEXT PRIMARY KEY,fluxer TEXT,name TEXT,animated INTEGER);
+        INSERT INTO emoji_links VALUES ('700','701','wave',1);
+    """)
+    await native.m.sync()
+    assert native.calls[-1]["emoji"] == "wave:701"
+    first.reactions = [custom]
+    await fx.handlers["on_raw_reaction_remove"](event())
+    await native.m.sync()
+    assert native.calls[-1]["op"] == "unreact" and native.calls[-1]["emoji"] == "👍"
+    first.reactions = []
+    await fx.handlers["on_raw_reaction_clear_emoji"](event())
+    await native.m.sync()
+    assert (
+        native.calls[-1]["op"] == "unreact" and native.calls[-1]["emoji"] == "wave:701"
+    )
+    first.reactions = [custom, Reaction()]
+    await fx.handlers["on_raw_reaction_add"](event())
+    await native.m.sync()
+    first.reactions = []
+    await fx.handlers["on_raw_reaction_clear"](event())
+    await native.m.sync()
+    assert [p["op"] for p in native.calls[-4:]] == [
+        "react",
+        "react",
+        "unreact",
+        "unreact",
+    ]
+    assert all(p["op"] != "edit" for p in native.calls)
+    assert not fx.t.calls
+
+
+@pytest.mark.asyncio
+async def test_native_reactors_summary_migration(fx, native):
+    native.grant()
+    await native.m.on_message(fx.message(reactions=[Reaction()]))
+    await native.m.sync()
+    fx.db.execute("UPDATE mirror_messages SET digest='old-summary-digest',historical=1")
+    fx.db.execute("UPDATE links SET history=1 WHERE discord='300'")
+    fx.db.execute("INSERT INTO mirror_reactors VALUES ('600','400')")
+    await native.restart().sync()
+    assert [v["op"] for v in native.calls] == ["create", "edit"]
+    assert native.calls[-1]["content"] == "こんにちは"
+    assert not fx.db.execute("SELECT 1 FROM mirror_reactors").fetchone()
+    await native.m.sync()
+    assert len(native.calls) == 2
+    # A newly approved reactor should repopulate the old summary first,
+    # even with many more recent messages in the ordinary rescan queue.
+    for mid in range(601, 610):
+        await native.m.on_message(fx.message(mid))
+    await native.m.sync()
+    native.grant("400")
+    fx.db.execute("INSERT INTO native_reaction_grants VALUES ('400','402')")
+    await native.restart().sync()
+    assert native.calls[-1]["op"] == "react" and native.calls[-1]["source"] == "600"
+    await native.m.on_raw_message_delete(event())
+    await native.m.sync()
+    assert not fx.db.execute("SELECT 1 FROM mirror_reaction_hints").fetchone()
+
+
+@pytest.mark.asyncio
+async def test_native_reaction_ambiguous_grant_release_retries(fx, native):
+    allow_reactions(fx, native)
+
+    async def unavailable(http, config, payload):
+        if payload["op"] == "react":
+            raise ValueError("unknown outcome")
+        return await native.send(http, config, payload)
+
+    native.transport.deliver.side_effect = unavailable
+    await native.m.on_message(fx.message(reactions=[Reaction()]))
+    await native.m.sync()
+    assert fx.db.execute("SELECT remote FROM mirror_reaction_state").fetchone()[0] == -1
+    fx.db.execute("UPDATE links SET relay=0 WHERE discord='400'")
+    await native.restart().sync()
+    assert native.calls[-1]["op"] == "unreact"
+    assert not fx.db.execute("SELECT 1 FROM mirror_reaction_state").fetchone()
+
+
+@pytest.mark.asyncio
+async def test_native_reaction_backfill_bounded_without_blocking_history(fx, native):
+    native.grant()
+    native.grant("400")
+    for sid in range(600, 612):
+        await native.m.on_message(fx.message(sid, reactions=[Reaction()]))
+    await native.m.sync()
+    fx.db.execute("INSERT INTO native_reaction_grants VALUES ('400','402')")
+    fx.db.execute("UPDATE links SET history=1 WHERE discord='300'")
+    await native.m.sync()
+    assert fx.search.called
+    assert 1 <= sum(p["op"] == "react" for p in native.calls) <= 2
+    await native.m.on_message(fx.message(620))
+    await native.m.sync()
+    assert any(p["source"] == "620" and p["op"] == "create" for p in native.calls)
+    for _ in range(12):
+        await native.m.sync()
+    assert sum(p["op"] == "react" for p in native.calls) == 12
+    assert not fx.db.execute("SELECT 1 FROM mirror_reaction_scans").fetchone()

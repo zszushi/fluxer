@@ -68,7 +68,7 @@ async def test_consent_session_and_replay(link):
     )
     with pytest.raises(ValueError):
         await begin(link, "7" * 18)
-        await link.confirm("7" * 18, B, DID, True, True, True, True)
+        await link.confirm("7" * 18, B, DID, True, True, True, True, True)
     link.remove(UID)
     assert not link.status(UID, B)["active"]
     assert link.db.execute("select active from links").fetchone() == (0,)
@@ -94,7 +94,7 @@ async def test_expiry(link):
     await begin(link)
     link.now = lambda: 620
     with pytest.raises(ValueError):
-        await link.confirm(UID, B, DID, True, True, True, True)
+        await link.confirm(UID, B, DID, True, True, True, True, True)
 
 
 @pytest.mark.asyncio
@@ -102,11 +102,11 @@ async def test_native_author_requires_fresh_approval(link):
     await begin(link)
     with pytest.raises(ValueError):
         await link.confirm(UID, B, DID, True, True, True, False)
-    await link.confirm(UID, B, DID, True, True, True, True)
+    await link.confirm(UID, B, DID, True, True, True, True, True)
     link.db.execute("DELETE FROM native_grants")
     old = link.status(UID, B)
     assert old["messages"] and not old["as_self"]
-    await link.confirm(UID, B, DID, True, True, True, True)
+    await link.confirm(UID, B, DID, True, True, True, True, True)
     assert link.status(UID, B)["as_self"]
     await link.confirm(UID, B, DID, False, False, False, False)
     assert not link.db.execute("SELECT 1 FROM native_grants").fetchone()
@@ -114,14 +114,35 @@ async def test_native_author_requires_fresh_approval(link):
 
 
 @pytest.mark.asyncio
+async def test_aggregate_opt_in_does_not_authorize_personal_reactions(link):
+    await begin(link)
+    await link.confirm(UID, B, DID, True, False, True, True)
+    link.db.execute("UPDATE links SET reactions=1")
+    old = link.status(UID, B)
+    assert old["reactions"] and not old["native_reactions"]
+    with pytest.raises(ValueError):
+        await link.confirm(UID, B, DID, True, True, True, True, False)
+    await link.confirm(UID, B, DID, True, True, True, True, True)
+    assert link.status(UID, B)["native_reactions"]
+    link.member.side_effect = TimeoutError()
+    await link.confirm(UID, B, DID, True, False, True, True, False)
+    info = link.status(UID, B)
+    assert info["messages"] and info["history"] and not info["native_reactions"]
+    link.member.side_effect = None
+    await link.confirm(UID, B, DID, True, True, True, True, True)
+    link.remove(UID)
+    assert not link.db.execute("SELECT 1 FROM native_reaction_grants").fetchone()
+
+
+@pytest.mark.asyncio
 async def test_server_proof_and_profile(link):
     await begin(link)
     link.member.side_effect = ValueError()
     with pytest.raises(ValueError):
-        await link.confirm(UID, B, DID, False, True, True, True)
+        await link.confirm(UID, B, DID, False, True, True, True, True)
     assert not link.current(UID)
     link.member.side_effect = None
-    await link.confirm(UID, B, DID, False, True, True, True)
+    await link.confirm(UID, B, DID, False, True, True, True, True)
     link.c["discord_token"] = "sample"
     link.json = AsyncMock(
         return_value={
@@ -184,7 +205,7 @@ async def test_membership_without_messages_and_offline_optout(link):
         info[k] for k in ("messages", "history", "reactions")
     )
     link.member.assert_awaited_once()
-    await link.confirm(UID, B, DID, False, True, True, True)
+    await link.confirm(UID, B, DID, False, True, True, True, True)
     assert link.status(UID, B)["messages"]
     link.member.side_effect = TimeoutError()
     await link.confirm(UID, B, DID, False, False, False, False)

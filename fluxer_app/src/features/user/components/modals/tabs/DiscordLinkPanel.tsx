@@ -24,7 +24,13 @@ interface Status {
 	as_self?: boolean;
 	history?: boolean;
 	reactions?: boolean;
+	native_reactions?: boolean;
 	channels?: Array<string>;
+}
+
+// Permission to show aggregate counts never implies permission to publish the person's name.
+function hasNamedReactions(status: Status): boolean {
+	return status.reactions === true && status.native_reactions === true;
 }
 
 interface Profile {
@@ -143,7 +149,7 @@ export function DiscordLinkPanel() {
 		const enabled = !!body.active && !body.pending && body.messages === true;
 		setMessages(enabled);
 		setHistory(enabled && body.history === true);
-		setReactions(enabled && body.reactions === true);
+		setReactions(enabled && hasNamedReactions(body));
 		setAgreed(false);
 		setRemoving(false);
 		setPreview(null);
@@ -203,7 +209,7 @@ export function DiscordLinkPanel() {
 		needsConsent ||
 		messages !== !!status.messages ||
 		history !== !!status.history ||
-		reactions !== !!status.reactions;
+		reactions !== hasNamedReactions(status);
 	const canConfirm =
 		linked && !conflict && status.discord && changed && agreed && (!messages || status.channels?.length);
 	const activate = () =>
@@ -216,6 +222,7 @@ export function DiscordLinkPanel() {
 					as_self: messages && agreed,
 					history: messages && history,
 					reactions: messages && reactions,
+					native_reactions: messages && reactions,
 				},
 			});
 			await load();
@@ -244,7 +251,10 @@ export function DiscordLinkPanel() {
 			setNotice('プロフィールを更新しました。');
 		});
 	let consentText = '上記のアカウントで本人確認とロール連携を行うことに同意します';
-	if (messages) {
+	if (messages && reactions) {
+		consentText =
+			'自分のFluxer名義で投稿を公開し、他の人の投稿を含む同期対象のリアクションに自分の名前を表示することに同意します';
+	} else if (messages) {
 		consentText = '選択したDiscordの投稿を、自分のFluxerアカウント名義で転送先のメンバーに公開することに同意します';
 	} else if (stopping) {
 		consentText = '本人確認とロール連携を維持したまま、投稿の転送停止とコピーの削除を依頼します';
@@ -310,7 +320,7 @@ export function DiscordLinkPanel() {
 						{messages && (
 							<>
 								<p style={sub}>
-									転送先を閲覧できるメンバー全員に、自分のFluxer名義の投稿として表示されます。添付がある場合だけDiscordへのリンクが付きます。
+									転送先を閲覧できるメンバー全員に、自分のFluxer名義の投稿として表示されます。添付ファイルや未対応のスタンプがある場合や長文を一部省略した場合は、Discordの元の投稿へのリンクが付きます。
 								</p>
 								<p style={sub}>
 									Fluxerで編集・削除してもDiscordには反映されません。Fluxerで編集した投稿はDiscordで編集しても上書きされませんが、Discordで元の投稿を削除した場合や転送停止・連携解除時には、編集済みのコピーも削除されます。
@@ -344,8 +354,18 @@ export function DiscordLinkPanel() {
 									setAgreed(false);
 								}}
 							/>
-							<span>自分のリアクションも集計し、投稿の本文に件数を表示する</span>
+							<span>Discordで付けたリアクションも自分のFluxer名義で同期する</span>
 						</label>
+						{status.active && status.reactions && !status.native_reactions && (
+							<p role="status">
+								投稿の本文に件数を表示する方式は終了しました。これまで集計を許可していた場合も、改めて同意するまで名前付きのリアクションは同期されません。
+							</p>
+						)}
+						{messages && (
+							<p style={sub}>
+								オンにすると、他の人の投稿を含む同期対象の投稿で、リアクションした人の一覧に自分のFluxer名が表示されます。Discordで取り消すか、この設定をオフにして保存すると、連携で追加した分だけが外れます。
+							</p>
+						)}
 						{changed && (
 							<label style={choice}>
 								<input disabled={busy} type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />

@@ -27,6 +27,7 @@ def init_db(db):
       name TEXT NOT NULL,animated INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS panel(channel TEXT PRIMARY KEY, message TEXT, cursor TEXT);
     CREATE TABLE IF NOT EXISTS native_grants(discord TEXT PRIMARY KEY,fluxer TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS native_reaction_grants(discord TEXT PRIMARY KEY,fluxer TEXT NOT NULL);
     """)
     if "relay" not in {r[1] for r in db.execute("PRAGMA table_info(links)")}:
         with db:
@@ -88,6 +89,14 @@ class Link:
                 name=row[1],
                 history=bool(row[2]),
                 reactions=bool(row[3]),
+                native_reactions=bool(
+                    row[3]
+                    and row[4]
+                    and self.db.execute(
+                        "SELECT 1 FROM native_reaction_grants WHERE discord=? AND fluxer=?",
+                        (row[0], uid),
+                    ).fetchone()
+                ),
                 messages=bool(row[4]),
                 as_self=bool(
                     row[4]
@@ -190,7 +199,15 @@ class Link:
                 raise ValueError()
 
     async def confirm(
-        self, uid, binding, discord, history, reactions, messages, as_self
+        self,
+        uid,
+        binding,
+        discord,
+        history,
+        reactions,
+        messages,
+        as_self,
+        native_reactions=False,
     ):
         self.expire()
         pending = self.pending.get((uid, binding))
@@ -209,8 +226,19 @@ class Link:
             raise ValueError()
         if not messages:
             history = reactions = False
+        if reactions is not native_reactions:
+            raise ValueError()
         # An established user may always stop forwarding even when Discord is unavailable.
-        if messages or not current or pending:
+        reducing = (
+            current
+            and current[4]
+            and not reactions
+            and (not history or current[2])
+            and self.db.execute(
+                "SELECT 1 FROM native_grants WHERE discord=? AND fluxer=?", (did, uid)
+            ).fetchone()
+        )
+        if (messages and not reducing) or not current or pending:
             await self.member(uid, did)
         self.expire()
         if pending != self.pending.get((uid, binding)) or current != self.current(uid):
@@ -231,6 +259,15 @@ class Link:
                 )
             else:
                 self.db.execute("DELETE FROM native_grants WHERE fluxer=?", (uid,))
+            if native_reactions:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO native_reaction_grants VALUES(?,?)",
+                    (did, uid),
+                )
+            else:
+                self.db.execute(
+                    "DELETE FROM native_reaction_grants WHERE fluxer=?", (uid,)
+                )
             self.db.execute(
                 """INSERT INTO links(discord,fluxer,active,history,reactions,relay) VALUES(?,?,1,?,?,?) ON CONFLICT(discord)
                DO UPDATE SET active=1,history=excluded.history,reactions=excluded.reactions,relay=excluded.relay""",
@@ -258,6 +295,7 @@ class Link:
                 (uid,),
             )
             self.db.execute("DELETE FROM consent WHERE fluxer=?", (uid,))
+            self.db.execute("DELETE FROM native_reaction_grants WHERE fluxer=?", (uid,))
             self.db.execute("DELETE FROM native_grants WHERE fluxer=?", (uid,))
         return {"ok": True}
 
@@ -330,6 +368,7 @@ class Link:
                         data["reactions"],
                         data["messages"],
                         data["as_self"],
+                        data["native_reactions"],
                     )
                 elif action == "profile":
                     result = await self.profile(uid)

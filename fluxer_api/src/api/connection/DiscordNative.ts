@@ -21,7 +21,8 @@ import {z} from 'zod';
 
 const id = z.string().regex(/^[1-9]\d{15,18}$/);
 const request = z.strictObject({
-	op: z.enum(['create', 'edit', 'delete']),
+	op: z.enum(['create', 'edit', 'delete', 'react', 'unreact']),
+	emoji: z.string().min(1).max(100).optional(),
 	source: id,
 	channel: id,
 	author: id,
@@ -46,6 +47,8 @@ function openStore() {
 		db.exec(`PRAGMA busy_timeout=3000;
  CREATE TABLE IF NOT EXISTS grants(owner TEXT PRIMARY KEY,author TEXT NOT NULL,history INTEGER NOT NULL,since INTEGER NOT NULL,scope TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS copies(source TEXT PRIMARY KEY, owner TEXT NOT NULL,author TEXT NOT NULL,channel TEXT NOT NULL,destination TEXT NOT NULL,state TEXT NOT NULL,fingerprint TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS reaction_grants(owner TEXT PRIMARY KEY,author TEXT NOT NULL,scope TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS reaction_receipts(source TEXT NOT NULL,owner TEXT NOT NULL,author TEXT NOT NULL,emoji TEXT NOT NULL,created INTEGER NOT NULL,PRIMARY KEY(source,owner,author,emoji));
  `);
 		return {db, scope, hash: createHash('sha256').update(JSON.stringify(scope)).digest('hex')};
 	} catch (e) {
@@ -55,9 +58,10 @@ function openStore() {
 }
 
 // Only the logged-in account can grant forwarding. The worker cannot write this database.
-export function setGrant(owner: string, author: string, history: boolean) {
+export function setGrant(owner: string, author: string, history: boolean, reactions = false) {
 	const {db, hash} = openStore();
 	try {
+		db.exec('BEGIN IMMEDIATE');
 		db.prepare(`INSERT INTO grants VALUES(?,?,?,?,?) ON CONFLICT(owner) DO UPDATE SET
  since=CASE WHEN author=excluded.author AND scope=excluded.scope THEN since ELSE excluded.since END,
  author=excluded.author,history=excluded.history,scope=excluded.scope`).run(
@@ -67,6 +71,9 @@ export function setGrant(owner: string, author: string, history: boolean) {
 			Date.now(),
 			hash,
 		);
+		db.prepare('DELETE FROM reaction_grants WHERE owner=?').run(owner);
+		if (reactions) db.prepare('INSERT INTO reaction_grants VALUES(?,?,?)').run(owner, author, hash);
+		db.exec('COMMIT');
 	} finally {
 		db.close();
 	}
@@ -76,6 +83,7 @@ export function revokeGrant(owner: string) {
 	const {db} = openStore();
 	try {
 		db.prepare('DELETE FROM grants WHERE owner=?').run(owner);
+		db.prepare('DELETE FROM reaction_grants WHERE owner=?').run(owner);
 	} finally {
 		db.close();
 	}
@@ -92,10 +100,10 @@ async function apply(c: Context<HonoEnv>, p: ImportRequest) {
 	try {
 		if (scope.channels[p.channel] !== p.destination || (p.target !== undefined && p.target !== p.source)) return null;
 		const prior = db.prepare('SELECT * FROM copies WHERE source=?').get(p.source);
+		const reaction = p.op === 'react' || p.op === 'unreact';
 		if (
 			prior &&
-			(prior.owner !== p.owner ||
-				prior.author !== p.author ||
+			((!reaction && (prior.owner !== p.owner || prior.author !== p.author)) ||
 				prior.channel !== p.channel ||
 				prior.destination !== p.destination)
 		)
@@ -109,6 +117,91 @@ async function apply(c: Context<HonoEnv>, p: ImportRequest) {
 		const channel = await repo.channelData.findUnique(channelId);
 		if (channel?.type !== 0 || !channel.guildId || channel.guildId.toString() !== scope.guild) return null;
 		const existing = await repo.messages.getMessage(channelId, messageId);
+		if (reaction) {
+			const emoji = p.emoji;
+			if (!prior || !emoji || /[%\s<>\p{Cc}]/u.test(emoji) || p.content !== undefined || p.reply || p.sticker_ids)
+				return null;
+			const custom = /^[A-Za-z0-9_]{2,32}:([1-9]\d{15,18})$/.exec(emoji);
+			if (!custom && emoji.includes(':')) return null;
+			const key = [p.source, p.owner, p.author, custom ? `:${custom[1]}` : emoji];
+			const receipt = db
+				.prepare('SELECT created FROM reaction_receipts WHERE source=? AND owner=? AND author=? AND emoji=?')
+				.get(...key);
+			const forget = () =>
+				db.prepare('DELETE FROM reaction_receipts WHERE source=? AND owner=? AND author=? AND emoji=?').run(...key);
+			const done = {id: p.source};
+			if (prior.state === 'sending') return null;
+			if (!existing || prior.state === 'removed') {
+				forget();
+				return done;
+			}
+			if (existing.authorId?.toString() !== prior.owner || existing.webhookId != null) return null;
+			const interactions = c.get('channelService').interactions;
+			if (p.op === 'unreact') {
+				if (receipt) {
+					await interactions.removeOwnReaction({
+						viewer,
+						userId,
+						channelId,
+						messageId,
+						emoji,
+						importedAt: Number(receipt.created),
+					});
+					forget();
+				}
+				return done;
+			}
+			const actor = await c.get('userRepository').findUnique(userId);
+			if (
+				!actor ||
+				actor.isBot ||
+				actor.isSystem ||
+				!(actor.flags & UserFlags.HAS_SESSION_STARTED) ||
+				actor.flags & (UserFlags.DELETED | UserFlags.SELF_DELETED | UserFlags.DISABLED) ||
+				(actor.tempBannedUntil && actor.tempBannedUntil.getTime() > Date.now())
+			)
+				return null;
+			await assertGuildAvailableForRequest(c, channel.guildId, actor);
+			assertAccountNotLimited(actor);
+			assertTierAllows(actor, TierGatedActions.REACTION, NO_TIER_CONTEXT);
+			const authorized = () =>
+				db
+					.prepare(
+						'SELECT 1 FROM reaction_grants JOIN grants USING(owner,author,scope) WHERE owner=? AND author=? AND scope=?',
+					)
+					.get(p.owner, p.author, hash);
+			if (!authorized()) return null;
+			// A receipt also protects a member's subsequent manual removal from backfill.
+			if (receipt) return done;
+			await interactions.addReaction({
+				viewer,
+				userId,
+				channelId,
+				messageId,
+				emoji,
+				requestCache,
+				onImported: (created) => {
+					db.prepare('INSERT OR IGNORE INTO reaction_receipts VALUES(?,?,?,?,?)').run(...key, created);
+				},
+			});
+			if (!authorized()) {
+				const added = db
+					.prepare('SELECT created FROM reaction_receipts WHERE source=? AND owner=? AND author=? AND emoji=?')
+					.get(...key);
+				if (added) {
+					await interactions.removeOwnReaction({
+						viewer,
+						userId,
+						channelId,
+						messageId,
+						emoji,
+						importedAt: Number(added.created),
+					});
+					forget();
+				}
+			}
+			return done;
+		}
 		// Reject collisions, even with the same user's pre-existing messages.
 		if (existing && (!prior || existing.authorId !== userId || existing.webhookId != null)) return null;
 		const done = {id: p.source};
@@ -129,6 +222,7 @@ async function apply(c: Context<HonoEnv>, p: ImportRequest) {
 				});
 			}
 			mark('removed');
+			db.prepare('DELETE FROM reaction_receipts WHERE source=?').run(p.source);
 			return done;
 		}
 		const user = await c.get('userRepository').findUnique(userId);

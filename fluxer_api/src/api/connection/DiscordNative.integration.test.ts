@@ -86,6 +86,52 @@ describe('Discord native import', () => {
 		return createBuilder<MessageResponse>(harness, fixture.owner.token).get(`${messages}/${id}`);
 	}
 
+	const reactionPath = () => `${messages}/${source}/reactions/${encodeURIComponent('👍')}`;
+	async function people() {
+		const result = await createBuilder<Array<{id: string}>>(harness, fixture.owner.token).get(reactionPath()).execute();
+		return result.map((r) => r.id);
+	}
+	it('requires the reactor’s own permission and displays the linked member on another person’s post', async () => {
+		setGrant(owner, author, true);
+		await post().execute();
+		const reactor = fixture.owner.userId;
+		const discord = '1212345678901234568';
+		const action = {op: 'react', emoji: '👍', owner: reactor, author: discord, content: undefined};
+		setGrant(reactor, discord, false);
+		await rejected(post(action));
+		setGrant(reactor, discord, false, true);
+		await rejected(post({...action, author}));
+		await rejected(post({...action, channel: '1512345678901234567'}));
+		await post(action).execute();
+		await post(action).execute();
+		expect(await people()).toEqual([reactor]);
+		expect((await read().execute()).content).toBe(content);
+		revokeGrant(reactor);
+		await rejected(post(action));
+		await post({...action, op: 'unreact'}).execute();
+		expect(await people()).toEqual([]);
+	});
+	it('preserves local reactions including manually re-added ones after withdrawal', async () => {
+		setGrant(owner, author, true, true);
+		await post().execute();
+		const add = {op: 'react', emoji: '👍', content: undefined};
+		const remove = {...add, op: 'unreact'};
+		const local = () => createBuilder(harness, senderToken).put(`${reactionPath()}/@me`).expect(204).execute();
+		const clear = () => createBuilder(harness, senderToken).delete(`${reactionPath()}/@me`).expect(204).execute();
+		await local();
+		await post(add).execute();
+		await post(remove).execute();
+		expect(await people()).toEqual([owner]);
+		await clear();
+		await post(add).execute();
+		await clear();
+		await post(add).execute();
+		expect(await people()).toEqual([]);
+		await local();
+		await post(remove).execute();
+		expect(await people()).toEqual([owner]);
+	});
+
 	it('stores one message with the linked author, source ID and timestamp and no webhook or embed', async () => {
 		setGrant(owner, author, true);
 		const first = await post().execute();

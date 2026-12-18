@@ -129,7 +129,9 @@ export class MessageReactionService {
 		emoji,
 		userId,
 		sessionId,
+		onImported,
 	}: {
+		onImported?: (createdAt: number) => void;
 		authChannel: AuthenticatedChannel;
 		messageId: MessageID;
 		emoji: string;
@@ -212,6 +214,10 @@ export class MessageReactionService {
 				emojiKey.id,
 				parsedEmoji.animated ?? false,
 			);
+			if (onImported) {
+				const createdAt = await this.storedReactionTime(channel.id, messageId, userId, emojiKey);
+				if (createdAt !== undefined) onImported(createdAt);
+			}
 			return parsedEmoji;
 		});
 		if (!addedEmoji) return;
@@ -231,7 +237,9 @@ export class MessageReactionService {
 		targetId,
 		sessionId,
 		actorId,
+		importedAt,
 	}: {
+		importedAt?: number;
 		authChannel: AuthenticatedChannel;
 		messageId: MessageID;
 		emoji: string;
@@ -251,9 +259,15 @@ export class MessageReactionService {
 		}
 		const parsedEmoji = await this.findStoredEmoji(channel.id, messageId, emojiKey);
 		if (!parsedEmoji) return;
-		const removed = await this.withReactionLock(channel.id, messageId, emojiKey, targetId, () =>
-			this.channelRepository.messageInteractions.removeReaction(channel.id, messageId, targetId, emojiKey),
-		);
+		const removed = await this.withReactionLock(channel.id, messageId, emojiKey, targetId, async () => {
+			// A manually re-added reaction belongs to the member, not the importer.
+			if (
+				importedAt !== undefined &&
+				(await this.storedReactionTime(channel.id, messageId, targetId, emojiKey)) !== importedAt
+			)
+				return false;
+			return this.channelRepository.messageInteractions.removeReaction(channel.id, messageId, targetId, emojiKey);
+		});
 		if (!removed) return;
 		await this.dispatchMessageReactionRemove({
 			channel,
@@ -342,6 +356,17 @@ export class MessageReactionService {
 			maxUsers,
 		);
 		return users.length >= maxUsers;
+	}
+
+	private async storedReactionTime(channelId: ChannelID, messageId: MessageID, userId: UserID, key: ReactionEmojiKey) {
+		const rows = await this.channelRepository.messageInteractions.listMessageReactions(channelId, messageId);
+		return rows
+			.find(
+				(r) =>
+					r.userId === userId &&
+					(key.id === undefined ? r.emojiName === key.name && BigInt(r.emojiId) === 0n : r.emojiId === key.id),
+			)
+			?.createdAt?.getTime();
 	}
 
 	private parseReactionEmojiKey(emoji: string): ReactionEmojiKey {

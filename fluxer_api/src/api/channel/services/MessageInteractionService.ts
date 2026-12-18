@@ -222,7 +222,9 @@ export class MessageInteractionService {
 		channelId,
 		messageId,
 		emoji,
+		onImported,
 	}: {
+		onImported?: (createdAt: number) => void;
 		userId: UserID;
 		viewer: ThreadViewer;
 		sessionId?: string;
@@ -235,7 +237,7 @@ export class MessageInteractionService {
 		if (!authChannel.guild) {
 			await this.assertConversationAllowed(authChannel.channel, userId);
 		}
-		await this.reactionService.addReaction({authChannel, messageId, emoji, userId, sessionId});
+		await this.reactionService.addReaction({authChannel, messageId, emoji, userId, sessionId, onImported});
 	}
 
 	async setPollVotes({
@@ -339,7 +341,9 @@ export class MessageInteractionService {
 		channelId,
 		messageId,
 		emoji,
+		importedAt,
 	}: {
+		importedAt?: number;
 		userId: UserID;
 		viewer: ThreadViewer;
 		sessionId?: string;
@@ -347,7 +351,16 @@ export class MessageInteractionService {
 		messageId: MessageID;
 		emoji: string;
 	}): Promise<void> {
-		await this.removeReaction({userId, viewer, sessionId, channelId, messageId, emoji, targetId: userId});
+		const authChannel = await this.authService.getChannelAuthenticated({userId, channelId, viewer});
+		await this.reactionService.removeReaction({
+			authChannel,
+			messageId,
+			emoji,
+			targetId: userId,
+			sessionId,
+			actorId: userId,
+			importedAt,
+		});
 	}
 
 	async removeAllReactionsForEmoji({

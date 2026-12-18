@@ -49,7 +49,7 @@ class Panel:
             + c["fluxer_url"]
             + "/discord-link)\n"
             "このFluxerにログインし、元のDiscordサーバーに参加しているアカウントで認証してください。本人確認後にロールを引き継げます。\n"
-            "投稿の同期は任意です。本人名義での取り込みに同意した場合のみ、元の投稿日時でFluxerに表示します。過去ログとリアクションは個別に選べます。転送をオフにするとコピーの削除を依頼できます。ロールは維持されます。",
+            "投稿の同期は任意です。同意した投稿は本人名義で元の投稿日時に表示されます。過去ログとリアクションは個別に選べます。リアクションを同期すると、押した人の一覧にあなたのFluxer名が表示されます。転送をオフにしてもロールは維持されます。",
             "allowed_mentions": {"parse": []},
         }
 
@@ -134,6 +134,7 @@ def finish_removals(db):
           AND NOT EXISTS (SELECT 1 FROM mirror_messages WHERE author=links.discord)
           AND NOT EXISTS (SELECT 1 FROM mirror_work WHERE author=links.discord)
           AND NOT EXISTS (SELECT 1 FROM mirror_reactors WHERE actor=links.discord)
+          AND NOT EXISTS (SELECT 1 FROM mirror_reaction_state WHERE actor=links.discord)
           AND NOT EXISTS (SELECT 1 FROM discord_role_grants WHERE member=links.fluxer)
         """)
 
