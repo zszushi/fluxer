@@ -515,7 +515,7 @@ export interface RegistrationUrlClaim {
 }
 
 const DEFAULT_REGISTRATION_CONFIG: InstanceRegistrationConfig = {
-	mode: 'open',
+	mode: process.env.FLUXER_INVITE_ONLY === '1' ? 'closed' : 'open',
 	admin_registration_urls_enabled: true,
 	allowed_email_domains: [],
 };

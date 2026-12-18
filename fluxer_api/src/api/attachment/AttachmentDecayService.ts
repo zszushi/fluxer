@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {AttachmentDecayRepository} from '@app/api/attachment/AttachmentDecayRepository';
+import {capacityMode} from '@app/api/attachment/CapacityPolicy';
 import type {AttachmentID, ChannelID, MessageID} from '@app/api/BrandedTypes';
 import type {InstanceAttachmentDecayEffectiveConfig} from '@app/api/instance/InstanceConfigRepository';
 import type {AttachmentDecayRow} from '@app/api/types/AttachmentDecayTypes';
@@ -51,7 +52,7 @@ export class AttachmentDecayService {
 
 	async upsertMany(payloads: Array<AttachmentDecayPayload>): Promise<void> {
 		const config = await this.resolveConfig();
-		if (!config.enabled) return;
+		if (!config.enabled || capacityMode()) return;
 		const rules = buildDecayRules(config);
 		for (const payload of payloads) {
 			const decay = computeDecay({sizeBytes: payload.sizeBytes, uploadedAt: payload.uploadedAt, rules});
@@ -80,7 +81,7 @@ export class AttachmentDecayService {
 	async extendForAttachments(attachments: Array<AttachmentDecayPayload>): Promise<void> {
 		if (attachments.length === 0) return;
 		const config = await this.resolveConfig();
-		if (!config.enabled) return;
+		if (!config.enabled || capacityMode()) return;
 		const rules = buildDecayRules(config);
 		const attachmentIds = attachments.map((a) => a.attachmentId);
 		const existingRecords = await this.repo.fetchByIds(attachmentIds);
@@ -123,7 +124,7 @@ export class AttachmentDecayService {
 	): Promise<number> {
 		if (attachments.length === 0) return 0;
 		const config = await this.resolveConfig();
-		if (!config.enabled) return 0;
+		if (!config.enabled || capacityMode()) return 0;
 		const rules = buildDecayRules(config);
 		const existingRecords = await this.repo.fetchByIds(attachments.map((a) => a.attachmentId));
 		const now = new Date();

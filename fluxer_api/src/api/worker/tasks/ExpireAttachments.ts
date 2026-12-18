@@ -2,12 +2,15 @@
 
 import {isAttachmentDecayReconcileRunning} from '@app/api/attachment/AttachmentDecayReconcileRun';
 import {AttachmentDecayRepository} from '@app/api/attachment/AttachmentDecayRepository';
+import {capacityMode} from '@app/api/attachment/CapacityPolicy';
 import {channelIdToUserId} from '@app/api/BrandedTypes';
+import {Config} from '@app/api/Config';
 import {makeAttachmentCdnKey, makeAttachmentCdnUrl} from '@app/api/channel/services/message/MessageHelpers';
 import {FAVORITE_COPY_DECAY_STATUS} from '@app/api/favorites/FavoritesCopyDecay';
 import {getFavorites} from '@app/api/favorites/FavoritesModule';
 import {Logger} from '@app/api/Logger';
 import {getExpiryBucket} from '@app/api/utils/AttachmentDecay';
+import {enforceCapacity} from '@app/api/worker/tasks/EnforceCapacity';
 import {getWorkerDependencies} from '@app/api/worker/WorkerContext';
 import type {WorkerTaskHandler} from '@pkgs/worker/src/contracts/WorkerTask';
 import {ms} from 'itty-time';
@@ -26,6 +29,11 @@ export async function processExpiredAttachments(now = new Date()): Promise<void>
 	if (await isAttachmentDecayReconcileRunning(kvClient)) {
 		Logger.info('Attachment decay reconcile in progress; skipping expireAttachments task');
 		return;
+	}
+	const mode = capacityMode();
+	if (mode) {
+		if (!Config.instance.selfHosted) throw new Error('Capacity mode requires self-hosting');
+		return enforceCapacity(mode, now);
 	}
 	const repo = new AttachmentDecayRepository();
 	let totalQueued = 0;

@@ -2,7 +2,7 @@
 
 import {cpSync, readdirSync, readFileSync, rmSync} from 'node:fs';
 import {isBuiltin} from 'node:module';
-import {dirname, join, resolve} from 'node:path';
+import {dirname, isAbsolute, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {build} from 'esbuild';
 
@@ -30,7 +30,7 @@ const workspacePlugin = {
 	name: 'fluxer-workspace',
 	setup(pluginBuild) {
 		pluginBuild.onResolve({filter: /^[^./]/}, (args) => {
-			if (WORKSPACE_PREFIXES.some((prefix) => args.path.startsWith(prefix))) {
+			if (isAbsolute(args.path) || WORKSPACE_PREFIXES.some((prefix) => args.path.startsWith(prefix))) {
 				return undefined;
 			}
 			const packageName = packageNameOf(args.path);

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import {capacityMode} from '@app/api/attachment/CapacityPolicy';
 
 import {Config} from '@app/api/Config';
 import {setDatabaseQueryExecutor} from '@app/api/database/CassandraQueryExecution';
@@ -92,7 +93,9 @@ function registerCronJobs(cron: CronScheduler, jobsStreamMaxAgeMs: number, kvCli
 	cron.upsert('processExpiredPremiumSweep', 'processExpiredPremiumSweep', {}, '0 0 * * * *', {ledger: false});
 	cron.upsert('closePaymentDisputeAccounts', 'closePaymentDisputeAccounts', {}, '0 40 * * * *', {ledger: false});
 	cron.upsert('processInactivityDeletions', 'processInactivityDeletions', {}, '0 0 */6 * * *', {ledger: false});
-	cron.upsert('expireAttachments', 'expireAttachments', {}, '0 0 */12 * * *', {ledger: false});
+	cron.upsert('expireAttachments', 'expireAttachments', {}, capacityMode() ? '0 */15 * * * *' : '0 0 */12 * * *', {
+		ledger: false,
+	});
 	cron.upsert('scanPollExpiries', 'scanPollExpiries', {}, '*/15 * * * * *', {ledger: false});
 	cron.upsert('expireReportSnapshots', 'expireReportSnapshots', {}, '0 15 5 * * *', {ledger: false});
 	if (jobsStreamMaxAgeMs > 0 && jobsStreamMaxAgeMs <= JOBS_STREAM_MAX_AGE_MS) {

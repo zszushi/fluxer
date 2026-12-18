@@ -1,0 +1,26 @@
+services:
+  fluxer:
+    image: localhost/fluxer:2026.1217.200741-capacity
+    pull_policy: never
+    restart: unless-stopped
+    stop_grace_period: 130s
+    environment:
+      FLUXER_DOMAIN: ${FLUXER_DOMAIN:?Set the public hostname}
+      FLUXER_INSTALL_METHOD: compose
+      FLUXER_NATIVE_API__FLUXER_INVITE_ONLY: "1"
+      FLUXER_NATIVE_API__FLUXER_CAPACITY_MODE: ${CAPACITY_MODE:-dry-run}
+      FLUXER_LIVEKIT_ENABLED: "false"
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+    volumes:
+      - type: bind
+        source: /srv/fluxer/data
+        target: /var/lib/fluxer
+        bind:
+          create_host_path: false
+    logging:
+      driver: local
+      options:
+        max-size: 20m
+        max-file: "3"
