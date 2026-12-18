@@ -30,12 +30,27 @@ const MAX_PENDING_OPERATIONS = 32;
 
 let globalLimitConfigService: LimitConfigService | null = null;
 
+export function capSelfHostedUploads(snapshot: LimitConfigSnapshot): LimitConfigSnapshot {
+	if (process.env.FLUXER_UPLOAD_30MB !== '1') return snapshot;
+	return {
+		...snapshot,
+		rules: snapshot.rules.map((rule) => {
+			const limits = {...rule.limits};
+			for (const key of ['max_attachment_file_size', 'max_bot_attachment_file_size'] as const) {
+				if (typeof limits[key] === 'number') limits[key] = Math.min(limits[key], 30_000_000);
+			}
+			return {...rule, limits};
+		}),
+	};
+}
 export class LimitConfigService {
 	private premiumMode: InstancePremiumMode = 'everyone';
-	private config: LimitConfigSnapshot = createDefaultLimitConfig({
-		selfHosted: Config.instance.selfHosted,
-		premiumMode: 'everyone',
-	});
+	private config: LimitConfigSnapshot = capSelfHostedUploads(
+		createDefaultLimitConfig({
+			selfHosted: Config.instance.selfHosted,
+			premiumMode: 'everyone',
+		}),
+	);
 	private hasLifecycleStarted = false;
 	private lifecycleGeneration = 0;
 	private initialization: Promise<void> | null = null;
@@ -154,6 +169,7 @@ export class LimitConfigService {
 						sanitizeLimitConfigForInstance(readStoredLimitOverrides(stored, buildOptions), buildOptions),
 						buildOptions,
 					);
+		this.config = capSelfHostedUploads(this.config);
 		this.premiumMode = premiumMode;
 		setCachedInstancePremiumMode(premiumMode);
 	}

@@ -3,8 +3,9 @@
 import type {AttachmentDecayPayload} from '@app/api/attachment/AttachmentDecayService';
 
 export const MIN_PROTECTED = 10n * 1024n * 1024n;
-export const HIGH = 120_000_000_000n;
-export const LOW = 100_000_000_000n;
+export const HOME_VOLUME = process.env.FLUXER_HOME_VOLUME === '1';
+export const HIGH = HOME_VOLUME ? 12_000_000_000n : 120_000_000_000n;
+export const LOW = HOME_VOLUME ? 10_000_000_000n : 100_000_000_000n;
 
 export function capacityMode() {
 	const mode = process.env.FLUXER_CAPACITY_MODE;

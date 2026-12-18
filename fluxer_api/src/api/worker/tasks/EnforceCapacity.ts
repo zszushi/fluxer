@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {statfs} from 'node:fs/promises';
 import {AttachmentDecayRepository} from '@app/api/attachment/AttachmentDecayRepository';
 import type {AttachmentDecayPayload} from '@app/api/attachment/AttachmentDecayService';
-import {HIGH, LOW, MIN_PROTECTED, planEviction} from '@app/api/attachment/CapacityPolicy';
+import {HIGH, HOME_VOLUME, LOW, MIN_PROTECTED, planEviction} from '@app/api/attachment/CapacityPolicy';
 import type {AttachmentID, ChannelID, MessageID} from '@app/api/BrandedTypes';
 import {Config} from '@app/api/Config';
 import {
@@ -24,7 +24,10 @@ const keyFor = (a: AttachmentDecayPayload) => makeAttachmentCdnKey(a.channelId, 
 async function usedBytes() {
 	const fs = await statfs('/var/lib/fluxer', {bigint: true});
 	const total = fs.blocks * fs.bsize;
-	if (total < 130_000_000_000n || total > 165_000_000_000n)
+	if (HOME_VOLUME) {
+		if (total < 15_000_000_000n || total > 18_000_000_000n)
+			throw new Error('Expected dedicated 16 GiB home filesystem');
+	} else if (total < 130_000_000_000n || total > 165_000_000_000n)
 		throw new Error('Expected dedicated 150 GB data filesystem');
 	return (fs.blocks - fs.bfree) * fs.bsize;
 }

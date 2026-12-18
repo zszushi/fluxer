@@ -7,6 +7,7 @@ services:
     environment:
       FLUXER_DOMAIN: ${FLUXER_DOMAIN:?Set the public hostname}
       FLUXER_INSTALL_METHOD: compose
+      FLUXER_NATIVE_API__FLUXER_UPLOAD_30MB: '1'
       FLUXER_NATIVE_API__FLUXER_INVITE_ONLY: "1"
       FLUXER_NATIVE_API__FLUXER_CAPACITY_MODE: ${CAPACITY_MODE:-dry-run}
       FLUXER_LIVEKIT_ENABLED: "false"
