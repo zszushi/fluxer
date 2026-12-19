@@ -212,3 +212,79 @@ async def test_membership_without_messages_and_offline_optout(link):
     assert link.current(UID) and not link.status(UID, B)["messages"]
     with pytest.raises(TimeoutError):
         await link.confirm(UID, B, DID, False, False, True, True)
+
+
+@pytest.mark.asyncio
+async def test_attachment_requires_active_import_and_fresh_exact_file(link):
+    source, attachment, ch, dest = (str(n) * 18 for n in (6, 7, 8, 9))
+    link.c.update(
+        channels={ch: "https://f.test/api/webhooks/999/secret"},
+        target_channels={ch: dest},
+        discord_token="test",
+    )
+    await begin(link)
+    await link.confirm(UID, B, DID, True, False, True, True)
+    link.db.executescript("""
+        CREATE TABLE mirror_messages(source,channel,author,owner,target,hook,historical);
+        CREATE TABLE mirror_work(source,op);
+    """)
+    link.db.execute(
+        "INSERT INTO mirror_messages VALUES(?,?,?,?,?,?,1)",
+        (source, ch, DID, UID, source, "native:" + dest),
+    )
+    url = f"https://cdn.discordapp.com/attachments/{ch}/{attachment}/name.png?ex=ff&hm=dummy"
+    file = {"id": attachment, "url": url}
+    message = {
+        "id": source,
+        "channel_id": ch,
+        "author": {"id": DID},
+        "attachments": [file],
+    }
+    link.json = AsyncMock(return_value=message)
+    args = {
+        "source": source,
+        "attachment": attachment,
+        "channel": ch,
+        "destination": dest,
+        "author": DID,
+        "owner": UID,
+    }
+    async with TestClient(TestServer(link.app())) as client:
+
+        async def get():
+            resp = await client.post(
+                "/media",
+                headers={"Authorization": "Bearer " + link.c["key"]},
+                json=args,
+            )
+            return await resp.json()
+
+        assert (await client.post("/media", json=args)).status == 403
+        assert await get() == {"url": url}
+        file["url"] = url + "&fresh=1"
+        assert await get() == {"url": file["url"]}
+        assert link.json.await_count == 2
+        for invalid in (
+            url.replace(ch, DID),
+            url.replace(attachment, UID),
+            url.replace("cdn.discordapp.com", "evil.test"),
+            url.replace("name.png", "%2e%2e"),
+            url.replace("https:", "http:"),
+            url.replace("name.png", "a%2fb"),
+        ):
+            file["url"] = invalid
+            assert "error" in await get()
+        file["url"] = url
+        message["attachments"] = []
+        assert "error" in await get()
+        message["attachments"] = [file]
+        message["author"]["id"] = UID
+        assert "error" in await get()
+        message["author"]["id"] = DID
+        calls = link.json.await_count
+        link.db.execute("INSERT INTO mirror_work VALUES(?,'delete')", (source,))
+        assert "error" in await get()
+        link.db.execute("DELETE FROM mirror_work")
+        link.remove(UID)
+        assert "error" in await get()
+        assert link.json.await_count == calls

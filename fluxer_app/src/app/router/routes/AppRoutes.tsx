@@ -9,6 +9,7 @@ import {AppLayout} from '@app/features/app/components/layout/AppLayout';
 import {DiscoveryLayout} from '@app/features/app/components/layout/DiscoveryLayout';
 import {FavoritesLayout} from '@app/features/app/components/layout/FavoritesLayout';
 import {GuildsLayout} from '@app/features/app/components/layout/GuildsLayout';
+import {DiscordMediaPage} from '@app/features/app/components/pages/DiscordMediaPage';
 import {NotFoundPage} from '@app/features/app/components/pages/NotFoundPage';
 import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import {isDiscoveryAvailable} from '@app/features/app/utils/DiscoveryFeatures';
@@ -179,6 +180,12 @@ const discordLinkRoute = createRoute({
 		}, []);
 		return null;
 	},
+});
+const discordMediaRoute = createRoute({
+	getParentRoute: () => appLayoutRoute,
+	id: 'discordMedia',
+	path: '/discord-media/:source/:attachment',
+	component: DiscordMediaPage,
 });
 const guildsLayoutRoute = createRoute({
 	getParentRoute: () => appLayoutRoute,
@@ -476,6 +483,7 @@ const threadPanelRoute = createRoute({
 });
 export const appRouteTree = appLayoutRoute.addChildren([
 	discordLinkRoute,
+	discordMediaRoute,
 	notificationsRoute,
 	youRoute,
 	userProfileRoute,

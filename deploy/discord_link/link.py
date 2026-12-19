@@ -8,7 +8,7 @@ import re
 import secrets
 import time
 from base64 import b64encode
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode, urlsplit
 
 from aiohttp import ClientTimeout, web
 
@@ -339,6 +339,80 @@ class Link:
             raise ValueError()
         return out
 
+    async def media(self, source, attachment, channel, destination, author, owner):
+        """Resolve the current CDN link without retaining or proxying the bytes."""
+        if not all(
+            ID.fullmatch(x)
+            for x in (source, attachment, channel, destination, author, owner)
+        ):
+            raise ValueError()
+        if (
+            not self.c.get("native_posts")
+            or self.c["target_channels"].get(channel) != destination
+            or channel not in self.c["channels"]
+        ):
+            raise ValueError()
+
+        def check():
+            row = self.db.execute(
+                """
+                SELECT m.historical FROM mirror_messages m
+                JOIN native_grants g ON g.discord=m.author AND g.fluxer=m.owner
+                WHERE m.source=? AND m.channel=? AND m.author=? AND m.owner=?
+                AND m.target=m.source AND m.hook=? AND NOT EXISTS
+                (SELECT 1 FROM mirror_work WHERE source=m.source AND op='delete')
+            """,
+                (source, channel, author, owner, "native:" + destination),
+            ).fetchone()
+            consent = self.current(owner)
+            if (
+                not row
+                or not consent
+                or consent[0] != author
+                or not consent[4]
+                or (row[0] and not consent[2])
+            ):
+                raise ValueError()
+
+        check()
+        message = await self.json(
+            "GET",
+            f"{DISCORD}/channels/{channel}/messages/{source}",
+            headers={"Authorization": "Bot " + self.c["discord_token"]},
+        )
+        if (
+            message["id"] != source
+            or message["channel_id"] != channel
+            or message.get("guild_id", self.c["discord_guild"])
+            != self.c["discord_guild"]
+            or message["author"]["id"] != author
+            or message["author"].get("bot")
+            or message.get("webhook_id")
+        ):
+            raise ValueError()
+        (item,) = [
+            a
+            for a in message["attachments"]
+            if a["id"] == attachment and not a.get("ephemeral")
+        ]
+        url = item["url"]
+        parsed = urlsplit(url)
+        path = f"/attachments/{channel}/{attachment}/"
+        name = unquote(parsed.path[len(path) :])
+        if (
+            len(url) > 4096
+            or parsed.scheme != "https"
+            or parsed.netloc != "cdn.discordapp.com"
+            or parsed.fragment
+            or not parsed.path.startswith(path)
+            or name in ("", ".", "..")
+            or re.search(r"[/\\\x00-\x1f]", name)
+            or re.search(r"[\x00-\x20\\]", url)
+        ):
+            raise ValueError()
+        check()
+        return {"url": url}
+
     async def dispatch(self, req):
         if not secrets.compare_digest(
             req.headers.get("Authorization", "").encode(),
@@ -351,6 +425,8 @@ class Link:
             action = req.match_info["action"]
             if action == "callback":
                 result = await self.callback(data["state"], data["code"])
+            elif action == "media":
+                result = await self.media(**data)
             else:
                 uid, binding = data["fluxer"], data["binding"]
                 if not ID.fullmatch(uid) or not re.fullmatch("[0-9a-f]{64}", binding):

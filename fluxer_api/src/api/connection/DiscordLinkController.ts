@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {createHmac} from 'node:crypto';
 import {Config} from '@app/api/Config';
-import {DiscordNativeController, revokeGrant, setGrant} from '@app/api/connection/DiscordNative';
+import {DiscordNativeController, mediaAccess, revokeGrant, setGrant} from '@app/api/connection/DiscordNative';
 import {DefaultUserOnly, LoginRequired} from '@app/api/middleware/AuthMiddleware';
 import {RateLimitMiddleware} from '@app/api/middleware/RateLimitMiddleware';
 import {ConnectionRateLimitConfigs as rates} from '@app/api/rate_limit_configs/ConnectionRateLimitConfig';
@@ -70,6 +70,39 @@ export function DiscordLinkController(app: HonoApp) {
 		}
 	}
 	app.get(root, RateLimitMiddleware(rates.CONNECTION_LIST), LoginRequired, DefaultUserOnly, (c) => invoke(c, 'status'));
+	app.get(
+		`${root}/media/:source/:attachment`,
+		RateLimitMiddleware(rates.CONNECTION_LIST),
+		LoginRequired,
+		DefaultUserOnly,
+		async (c) => {
+			c.header('Cache-Control', 'private, no-store');
+			c.header('Referrer-Policy', 'no-referrer');
+			const reject = () => c.json({error: 'not_available'}, 404);
+			const key = options();
+			if (!key || !c.get('authSession')) return reject();
+			const {source, attachment} = c.req.param();
+			try {
+				const access = await mediaAccess(c, source, attachment);
+				if (!access) return reject();
+				const {url} = await relay(key, 'media', access);
+				if (typeof url !== 'string' || url.length > 4096 || !url.startsWith('https://cdn.discordapp.com/'))
+					return reject();
+				const parsed = new URL(url);
+				const prefix = `/attachments/${access.channel}/${attachment}/`;
+				if (
+					parsed.origin !== 'https://cdn.discordapp.com' ||
+					parsed.hash ||
+					!parsed.pathname.startsWith(prefix) ||
+					!/^([^/\\]+)$/.test(decodeURIComponent(parsed.pathname.slice(prefix.length)))
+				)
+					return reject();
+				return c.json({url});
+			} catch {
+				return reject();
+			}
+		},
+	);
 	app.post(`${root}/authorize`, RateLimitMiddleware(rates.OAUTH_AUTHORIZE), LoginRequired, DefaultUserOnly, (c) =>
 		invoke(c, 'authorize'),
 	);

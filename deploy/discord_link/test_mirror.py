@@ -11,7 +11,7 @@ import aiohttp
 import discord
 import pytest
 
-from mirror import Mirror, render
+from mirror import Mirror, native_text, render
 
 CONFIG = {
     "discord_guild": "100",
@@ -650,7 +650,11 @@ async def test_native_no_webhooks_or_bots_replies_stickers_and_text(fx, native):
     )
     await native.m.on_message(first)
     await native.m.on_message(
-        fx.message(601, reference=NS(message_id=600), attachments=[NS(url="secret")])
+        fx.message(
+            601,
+            reference=NS(message_id=600),
+            attachments=[NS(id=555, filename="写真.png", url="secret")],
+        )
     )
     await native.m.on_message(fx.message(602, uid=555))
     await native.m.on_message(fx.message(603, uid=401))
@@ -661,7 +665,8 @@ async def test_native_no_webhooks_or_bots_replies_stickers_and_text(fx, native):
     assert a["sticker_ids"] == ["445"] and not a["historical"]
     assert (
         b["reply"] == "1600"
-        and b["content"] == "こんにちは\nhttps://discord.com/channels/100/101/601"
+        and b["content"]
+        == "こんにちは\n[写真.png](https://test.invalid/discord-media/601/555)"
     )
     first.content = "🌏" * 1500
     await native.m.on_raw_message_edit(event())
@@ -675,6 +680,84 @@ async def test_native_no_webhooks_or_bots_replies_stickers_and_text(fx, native):
     await native.m.sync()
     assert native.calls[-1]["op"] == "delete" and native.calls[-1]["target"] == "1600"
     assert not fx.t.calls
+
+
+def test_attachment_links_escape_spoilers_and_discard_private_urls(fx):
+    secret = "https://cdn.discordapp.com/attachments/123/456/name?hm=secret"
+    msg = fx.message(
+        content="",
+        attachments=[
+            NS(id=501, filename="日本語 [写真](3).png", url=secret, proxy_url=secret),
+            NS(id=502, filename="SPOILER_ここ||だけ.txt", url=secret),
+            NS(id=503, filename="movie.mp4", is_spoiler=lambda: True),
+            NS(id=504, filename=secret),
+            NS(id=505, filename="x](injection) @everyone\nname.txt"),
+            NS(id=501, filename="duplicate.png"),
+        ],
+    )
+    result = native_text(msg, "100", "101", {}, [], "https://test.invalid/")
+    assert result.splitlines() == [
+        r"[日本語 \[写真\]\(3\).png](https://test.invalid/discord-media/600/501)",
+        r"||[ここ\|\|だけ.txt](https://test.invalid/discord-media/600/502)||",
+        "||[movie.mp4](https://test.invalid/discord-media/600/503)||",
+        "[添付ファイル](https://test.invalid/discord-media/600/504)",
+        r"[x\]\(injection\) ＠everyone name.txt](https://test.invalid/discord-media/600/505)",
+    ]
+    msg.content = secret
+    result = native_text(msg, "100", "101", {}, [], "https://test.invalid")
+    assert (
+        "secret" not in result
+        and "discordapp" not in result
+        and "discord.com/channels" not in result
+    )
+
+
+def test_attachment_limit_preserves_all_ten_urls_and_spoilers(fx):
+    files = [
+        NS(id=1111111111111111111 + idx, filename="SPOILER_" + "🥐[]\\" * 200)
+        for idx in range(10)
+    ]
+    msg = fx.message(
+        1234567890123456789,
+        content="🌏" * 2000,
+        attachments=files,
+        stickers=[NS(id=44)],
+    )
+    result = native_text(msg, "100", "101", {}, [], "https://test.invalid")
+    assert len(result.encode("utf-16-le")) <= 4000
+    assert result.splitlines()[0].endswith("…")
+    assert "discord.com/channels" not in result
+    assert len(result.splitlines()) == 11
+    for line, attachment in zip(result.splitlines()[1:], files, strict=True):
+        assert line.startswith("||[") and line.endswith(
+            f"](https://test.invalid/discord-media/{msg.id}/{attachment.id})||"
+        )
+
+
+def test_attachment_invalid_ids_never_leak_or_fall_back_to_discord(fx):
+    msg = fx.message(
+        content="",
+        attachments=[
+            NS(id=v, url="private")
+            for v in ["", 0, None, -1, "../999", "12?key=x", 2**64]
+        ],
+    )
+    assert (
+        native_text(msg, "100", "101", {}, [], "https://test.invalid")
+        == "［添付を表示できません］"
+    )
+    msg.attachments.append(NS(id=567))
+    assert (
+        native_text(msg, "100", "101", {}, [], "https://test.invalid")
+        == "[添付ファイル](https://test.invalid/discord-media/600/567)"
+    )
+    with pytest.raises(ValueError):
+        native_text(msg, "100", "101", {}, [], "https://test.invalid/?secret")
+    msg.attachments = []
+    msg.stickers = [NS(id=999)]
+    assert native_text(msg, "100", "101", {}, [], "https://test.invalid").endswith(
+        "https://discord.com/channels/100/101/600"
+    )
 
 
 @pytest.mark.asyncio

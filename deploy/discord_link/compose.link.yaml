@@ -7,7 +7,7 @@ services:
     volumes:
       - ./link-ledger:/run/discord-native:rw
   discord-link:
-    image: localhost/fluxer-discord-link:5
+    image: localhost/fluxer-discord-link:6
     restart: unless-stopped
     env_file: ./link-secrets/link.env
     read_only: true

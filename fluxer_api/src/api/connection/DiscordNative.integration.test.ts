@@ -54,6 +54,7 @@ describe('Discord native import', () => {
 		getConfig().instance.selfHosted = true;
 	});
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		getConfig().instance.selfHosted = originalSelfHosted;
 		vi.unstubAllEnvs();
 		if (directory) await rm(directory, {recursive: true, force: true});
@@ -87,6 +88,45 @@ describe('Discord native import', () => {
 	}
 
 	const reactionPath = () => `${messages}/${source}/reactions/${encodeURIComponent('👍')}`;
+	it('resolves only linked files for current readers, with fresh short-lived URLs and no cache', async () => {
+		const aid = '1512345678901234567';
+		const path = `/users/@me/discord-link/media/${source}/${aid}`;
+		const url = `https://cdn.discordapp.com/attachments/${channel}/${aid}/image.png?ex=1&hm=test`;
+		const get = (token = fixture.owner.token, route = path) => createBuilder<{url: string}>(harness, token).get(route);
+		setGrant(owner, author, true);
+		await post({content: `[image.png](https://chat.test/discord-media/${source}/${aid})`}).execute();
+		const original = globalThis.fetch;
+		let calls = 0;
+		const replies = [
+			url,
+			url.replace('ex=1', 'ex=2'),
+			url.replace(channel, source),
+			url.replace('cdn.discordapp.com', 'evil.test'),
+		];
+		vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, options) => {
+			if (String(input) !== 'http://discord-link:8091/media') return original(input, options);
+			++calls;
+			expect(JSON.parse(String(options?.body))).toEqual({source, attachment: aid, owner, author, destination, channel});
+			return Response.json({url: replies.shift()});
+		});
+		await get(senderToken, path.replace(aid, author)).expect(404).execute();
+		expect(calls).toBe(0);
+		const {response} = await get().executeRaw();
+		expect(response.status).toBe(200);
+		expect(response.headers.get('cache-control')).toContain('no-store');
+		expect((await get().execute()).url).toBe(url.replace('ex=1', 'ex=2'));
+		await get().expect(404).execute();
+		await get().expect(404).execute();
+		await createPermissionOverwrite(harness, fixture.owner.token, destination, owner, {
+			type: 1,
+			allow: '0',
+			deny: Permissions.VIEW_CHANNEL.toString(),
+		});
+		await get(senderToken).expect(404).execute();
+		revokeGrant(owner);
+		await get().expect(404).execute();
+		expect(calls).toBe(4);
+	});
 	async function people() {
 		const result = await createBuilder<Array<{id: string}>>(harness, fixture.owner.token).get(reactionPath()).execute();
 		return result.map((r) => r.id);

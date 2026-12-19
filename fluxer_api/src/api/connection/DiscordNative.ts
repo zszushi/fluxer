@@ -6,6 +6,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {createChannelID, createMessageID, createUserID} from '@app/api/BrandedTypes';
 import {Config} from '@app/api/Config';
 import type {MessageRequest, MessageUpdateRequest} from '@app/api/channel/MessageTypes';
+import {viewerFromCtx} from '@app/api/experiment/ChannelThreadsGate';
 import {assertGuildAvailableForRequest} from '@app/api/middleware/GuildAvailabilityMiddleware';
 import type {HonoApp, HonoEnv} from '@app/api/types/HonoEnv';
 import {assertAccountNotLimited} from '@app/api/user/AccountLimit';
@@ -93,6 +94,48 @@ function fingerprint(content: string | null | undefined, edited: string | null |
 	return createHash('sha256')
 		.update(JSON.stringify([content ?? '', edited ?? '']))
 		.digest('hex');
+}
+
+// A link is an identifier, never a capability. Check the current reader's history access
+// on the actual imported message, irrespective of who copied the URL.
+export async function mediaAccess(c: Context<HonoEnv>, source: string, attachment: string) {
+	if (!id.safeParse(source).success || !id.safeParse(attachment).success) return null;
+	const {db, scope, hash} = openStore();
+	try {
+		const row = db
+			.prepare(`SELECT m.channel,m.destination,m.owner,m.author,g.history,g.since FROM copies m
+			JOIN grants g USING(owner,author) WHERE m.source=? AND m.state='sent' AND g.scope=?`)
+			.get(source, hash);
+		if (!row || typeof row.channel !== 'string' || scope.channels[row.channel] !== row.destination) return null;
+		if (!row.history && Number(BigInt(source) >> 22n) + 1420070400000 < Number(row.since)) return null;
+		const channelId = createChannelID(BigInt(String(row.destination)));
+		const channel = await c.get('channelRepository').channelData.findUnique(channelId);
+		if (channel?.type !== 0 || channel.guildId?.toString() !== scope.guild) return null;
+		const message = await c.get('messageRequestService').getMessage({
+			viewer: viewerFromCtx(c),
+			userId: c.get('user').id,
+			channelId,
+			messageId: createMessageID(BigInt(source)),
+			requestCache: c.get('requestCache'),
+			includeSaved: false,
+		});
+		if (
+			message.author.id !== row.owner ||
+			message.webhook_id != null ||
+			!message.content?.includes(`/discord-media/${source}/${attachment})`)
+		)
+			return null;
+		return {
+			source,
+			attachment,
+			channel: row.channel,
+			owner: row.owner,
+			author: row.author,
+			destination: row.destination,
+		};
+	} finally {
+		db.close();
+	}
 }
 
 async function apply(c: Context<HonoEnv>, p: ImportRequest) {

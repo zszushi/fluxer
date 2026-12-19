@@ -137,16 +137,66 @@ def render(message, guild, channel, owner, reactions, parent=None, emojis=None):
     return payload
 
 
-def native_text(message, guild, channel, emojis, stickers):
+def _attachment_lines(message, base_url):
+    """Only generate links to the local access-controlled endpoint. Never use attachment URLs."""
+    origin = base_url.rstrip("/")
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", origin):
+        raise ValueError("Invalid attachment origin")
+    msg_id = snowflake(message.id)
+    entries = []
+    seen = set()
+    # Reserve a minimum label and the full URL for each file before clipping any text.
+    budget = 1900
+    for item in message.attachments:
+        uid = str(getattr(item, "id", ""))
+        if not SNOWFLAKE.fullmatch(uid) or int(uid) >= 1 << 64 or uid in seen:
+            continue
+        seen.add(uid)
+        name = str(getattr(item, "filename", None) or "添付ファイル")
+        check = getattr(item, "is_spoiler", False)
+        spoiler = name.startswith("SPOILER_") or (check() if callable(check) else check)
+        marker = "||" if spoiler else ""
+        name = name.removeprefix("SPOILER_") if spoiler else name
+        name = re.sub(
+            r"[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]", " ", name
+        ).strip()
+        if not name or re.search(
+            r"://|www\.|(?:cdn|media)\.discordapp\.", name, re.IGNORECASE
+        ):
+            name = "添付ファイル"
+        name = name.replace("@", "＠").replace("<", "＜").replace(">", "＞")
+        url = f"{origin}/discord-media/{msg_id}/{uid}"
+        # One newline, markdown brackets, optional spoiler delimiters and the ASCII URL.
+        overhead = 5 + len(url) + 2 * len(marker)
+        if budget - overhead < 8 * (len(entries) + 1):
+            break
+        budget -= overhead
+        entries.append((name, marker, url))
+    if not entries:
+        return "［添付を表示できません］"
+    label_limit = min(255, budget // len(entries))
+    lines = []
+    for name, marker, url in entries:
+        label = re.sub(r"([\\[\]()*_~|\x60])", r"\\\1", name)
+        label = clip(label, label_limit)
+        lines.append(f"{marker}[{label}]({url}){marker}")
+    return "\n".join(lines)
+
+
+def native_text(message, guild, channel, emojis, stickers, base_url):
     """The original text only. Reactions use separate per-member operations."""
     text = PRIVATE_LINK.sub("［元の投稿を参照］", message.content or "")
     text = CUSTOM_EMOJI.sub(lambda m: emojis.get(m[2], f":{m[1]}:"), text)
     text = IDENTIFIER.sub("［Discordメンション］", text)
     text = re.sub(r"@(everyone|here)\b", r"＠\1", text)
     suffix = ""
-    if (
-        message.attachments
-        or len(getattr(message, "stickers", [])) > len(stickers)
+    if message.attachments:
+        links = _attachment_lines(message, base_url)
+        if not text.strip():
+            return links
+        suffix = "\n" + links
+    elif (
+        len(getattr(message, "stickers", [])) > len(stickers)
         or clip(text + suffix, 2000) != text + suffix
     ):
         suffix += (
@@ -960,7 +1010,14 @@ class Mirror:
             actors = set()
             stickers = self._sticker_ids(message)
             editable = {
-                "content": native_text(message, self.guild, channel, emojis, stickers)
+                "content": native_text(
+                    message,
+                    self.guild,
+                    channel,
+                    emojis,
+                    stickers,
+                    self.native_config["fluxer_url"],
+                )
             }
         else:
             counts, actors = await self._counts(message, emojis, refs)
