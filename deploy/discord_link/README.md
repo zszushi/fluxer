@@ -49,6 +49,10 @@ One-way relay for a single Discord guild and a single self-hosted Fluxer communi
 * Source edits, removals and withdrawals use a persistent queue. Unlinking requests deletion of mirrored posts, reaction attribution and service-granted roles. The user's explicitly saved Fluxer profile edits remain. Missing webhook credentials or revoked permissions can block cleanup. Preserve the database and investigate retries. Unexpected restarts between remote creation and local commit can require manual reconciliation.
 * Use the Discord API only for approved app functions and user-directed sharing. Restrict the application to the intended guild. Review channel access again after changes in either guild. Historical retrieval uses author-filtered Discord guild search and depends on the API, indexing and permissions. No user token or screen scraping is used.
 
+## Inline previews
+
+The self-hosted web client previews images and videos on the original mirrored message when inline attachment media is enabled. Keep the two CSP additions in compose.link.yaml, merging any existing extra sources. The browser contacts Discord's CDN directly when the attachment becomes visible. Hidden spoilers wait until revealed. The message retains the signed-in file link for unsupported formats, external clients and failed previews.
+
 ## Tests
 
 Run pytest from this directory with Python 3.13, discord.py 2.7.1, aiohttp 3.14.5, pytest and pytest-asyncio. The fixtures use in-memory state and fake services. The API tests are in fluxer_api/src/api/connection/DiscordLinkController.test.ts.

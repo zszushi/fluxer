@@ -139,6 +139,9 @@ export function isViewerImageItem(item: MediaViewerItem): boolean {
 }
 
 export function buildViewerMediaURL(item: MediaViewerItem): string {
+	// Signed Discord attachments must keep their original query parameters.
+	if (item.src.startsWith('https://cdn.discordapp.com/attachments/') && item.originalSrc.includes('/discord-media/'))
+		return item.src;
 	if (item.src.startsWith('blob:')) {
 		return item.src;
 	}

@@ -3,27 +3,12 @@
 import {Routes} from '@app/app/Routes';
 import styles from '@app/features/app/components/pages/NotFoundPage.module.css';
 import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
+import {discordID as ID, isAttachmentUrl} from '@app/features/messaging/utils/DiscordMedia';
 import * as RouterUtils from '@app/features/navigation/utils/RouterUtils';
 import {useParams} from '@app/features/platform/components/router/RouterReact';
 import {http} from '@app/features/platform/transport/RestTransport';
 import {Button} from '@app/features/ui/button/Button';
 import {useEffect, useState} from 'react';
-
-const ID = /^\d{16,19}$/;
-const CDN_ATTACHMENT = /^https:\/\/cdn\.discordapp\.com\/attachments\/\d+\/(\d{16,19})\/([^/\\?#]+)(?:\?[^#\\]*)?$/u;
-
-// Validate the raw path before browser normalization can remove dot segments.
-function isAttachmentUrl(value: unknown, attachment: string): value is string {
-	if (typeof value !== 'string' || /[\s\p{Cc}]/u.test(value)) return false;
-	const match = CDN_ATTACHMENT.exec(value);
-	if (!match?.[2] || match[1] !== attachment) return false;
-	try {
-		const filename = decodeURIComponent(match[2]);
-		return filename !== '.' && filename !== '..' && !/[/\\\p{Cc}]/u.test(filename);
-	} catch {
-		return false;
-	}
-}
 
 export function DiscordMediaPage() {
 	const {source, attachment} = useParams() as {source: string; attachment: string};

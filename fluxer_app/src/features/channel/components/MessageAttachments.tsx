@@ -3,6 +3,7 @@
 import {GroupDMAvatar} from '@app/features/app/components/shared/GroupDMAvatar';
 import {SpoilerOverlay} from '@app/features/app/components/shared/SpoilerOverlay';
 import {ChannelIcon} from '@app/features/channel/components/ChannelIcon';
+import {DiscordMediaPreviews} from '@app/features/channel/components/DiscordMediaPreviews';
 import {Attachment} from '@app/features/channel/components/embeds/attachments/Attachment';
 import {AttachmentMosaic} from '@app/features/channel/components/embeds/attachments/AttachmentMosaic';
 import {Embed} from '@app/features/channel/components/embeds/ChannelEmbed';
@@ -649,6 +650,9 @@ export const MessageAttachments = observer(() => {
 					</FocusRing>
 				</SpoileredUrlEmbed>
 			))}
+			{!message.isCrosspostSourceDeleted && message.content.includes('/discord-media/') && (
+				<DiscordMediaPreviews content={message.content} source={message.id} channelId={message.channelId} />
+			)}
 			{message.stickers && message.stickers.length > 0 && (
 				<div className={styles.stickersContainer} data-flx="channel.message-attachments.stickers-container">
 					{message.stickers.map((sticker: MessageStickerItem) => (

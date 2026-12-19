@@ -4,6 +4,8 @@ services:
     env_file: ./link-secrets/link-api.env
     environment:
       FLUXER_NATIVE_API__DISCORD_NATIVE_DIR: /run/discord-native
+      FLUXER_CSP_EXTRA_IMG_SRC: https://cdn.discordapp.com/attachments/
+      FLUXER_CSP_EXTRA_MEDIA_SRC: https://cdn.discordapp.com/attachments/
     volumes:
       - ./link-ledger:/run/discord-native:rw
   discord-link:
